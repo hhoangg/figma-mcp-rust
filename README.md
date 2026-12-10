@@ -6,6 +6,11 @@
 > with structured logging, race-free request correlation, and a declarative tool table;
 > see "What changed in the Rust rewrite" below.
 
+## Credits / Nguồn gốc
+
+1. **Bản Go gốc `figma-mcp-go`** của vkhanhqui (Qui Vo Khanh): https://github.com/vkhanhqui/figma-mcp-go. Repo này đã bị gỡ (DMCA); source tham chiếu lấy từ mirror Glama https://glama.ai/mcp/servers/vkhanhqui/figma-mcp-go (commit `d55dc6c558c2a5e03ecbca887fdb1869775b1dc6`).
+2. **Bản Rust gốc `figma-mcp-rust`** của Alvin Indra: https://github.com/alvinindra/figma-mcp-rust (upstream của fork private này). Xem [docs/LOCAL.md](docs/LOCAL.md) cho các bản vá và cách đồng bộ upstream.
+
 Figma MCP: Free, No Rate Limits
 <p>
   <a href="https://www.npmjs.com/package/@alvinindra/figma-mcp-rust"><img src="https://img.shields.io/npm/v/@alvinindra/figma-mcp-rust?color=blue" alt="npm version" /></a>
