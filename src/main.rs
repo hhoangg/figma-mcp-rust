@@ -19,7 +19,7 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 #[derive(Debug, Parser)]
 #[command(name = "figma-mcp-rust", version = VERSION)]
 struct Cli {
-    /// IP address to listen on (use 0.0.0.0 to accept remote connections).
+    /// IP address to listen on. Local patch: loopback addresses only.
     #[arg(long, default_value = "127.0.0.1")]
     ip: String,
 
@@ -37,11 +37,9 @@ async fn main() -> anyhow::Result<()> {
         .ip
         .parse()
         .map_err(|_| anyhow::anyhow!("invalid IP address: {:?}", cli.ip))?;
+    // Local patch: refuse to expose the unauthenticated bridge to the network.
     if !ip.is_loopback() {
-        warn!(
-            "binding to {} — server will be reachable from the network with no authentication",
-            ip
-        );
+        anyhow::bail!("refusing to bind non-loopback address {ip}: only loopback is allowed");
     }
     let addr = SocketAddr::new(ip, cli.port);
 

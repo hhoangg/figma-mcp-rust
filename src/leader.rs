@@ -5,7 +5,7 @@ use std::net::SocketAddr;
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, State, WebSocketUpgrade};
-use axum::http::StatusCode;
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::IntoResponse;
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -52,11 +52,7 @@ impl Leader {
             bridge: self.bridge.clone(),
             version: self.version.clone(),
         };
-        let app = Router::new()
-            .route("/ping", get(handle_ping))
-            .route("/rpc", post(handle_rpc))
-            .route("/ws", get(handle_ws))
-            .with_state(state);
+        let app = router(state.bridge.clone(), state.version.clone());
 
         let cancel = self.cancel.clone();
         let addr = self.addr;
@@ -98,11 +94,41 @@ async fn handle_ping(State(state): State<AppState>) -> impl IntoResponse {
     })
 }
 
+/// Local patch: the Figma plugin iframe has an opaque origin ("null"); native
+/// clients send no Origin. Anything else is a web page trying to reach us.
+pub fn ws_origin_allowed(headers: &HeaderMap) -> bool {
+    match headers.get(header::ORIGIN) {
+        None => true,
+        Some(v) => matches!(v.to_str(), Ok("") | Ok("null")),
+    }
+}
+
+/// Local patch: internal RPC is only used by follower processes (no Origin).
+pub fn rpc_origin_allowed(headers: &HeaderMap) -> bool {
+    !headers.contains_key(header::ORIGIN)
+}
+
+pub fn router(state_bridge: Bridge, version: String) -> Router {
+    Router::new()
+        .route("/ping", get(handle_ping))
+        .route("/rpc", post(handle_rpc))
+        .route("/ws", get(handle_ws))
+        .with_state(AppState {
+            bridge: state_bridge,
+            version,
+        })
+}
+
 async fn handle_ws(
+    headers: HeaderMap,
     ws: WebSocketUpgrade,
     ConnectInfo(remote): ConnectInfo<SocketAddr>,
     State(state): State<AppState>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    if !ws_origin_allowed(&headers) {
+        warn!(target: "leader", "rejected websocket from origin {:?}", headers.get(header::ORIGIN));
+        return StatusCode::FORBIDDEN.into_response();
+    }
     // Cap inbound payloads at 100 MB to match the Go server's read-limit bump
     // for large Figma documents.
     let ws = ws
@@ -111,12 +137,22 @@ async fn handle_ws(
     ws.on_upgrade(move |socket| async move {
         state.bridge.handle_socket(socket, remote.to_string()).await;
     })
+    .into_response()
 }
 
 async fn handle_rpc(
     State(state): State<AppState>,
+    headers: HeaderMap,
     Json(req): Json<RpcRequest>,
-) -> impl IntoResponse {
+) -> axum::response::Response {
+    if !rpc_origin_allowed(&headers) {
+        warn!(target: "leader", "rejected rpc with Origin header");
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    handle_rpc_inner(state, req).await.into_response()
+}
+
+async fn handle_rpc_inner(state: AppState, req: RpcRequest) -> impl IntoResponse {
     info!(
         target: "leader",
         "rpc {} nodeIDs={:?}",
@@ -175,4 +211,33 @@ async fn handle_rpc(
 /// Helper for callers that want raw shared `Arc<Bridge>`. (Currently unused but useful for tests.)
 pub fn shared(b: &Bridge) -> Arc<Bridge> {
     Arc::new(b.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::http::HeaderValue;
+
+    fn h(o: Option<&str>) -> HeaderMap {
+        let mut m = HeaderMap::new();
+        if let Some(o) = o {
+            m.insert(header::ORIGIN, HeaderValue::from_str(o).unwrap());
+        }
+        m
+    }
+
+    #[test]
+    fn ws_origin_policy() {
+        assert!(ws_origin_allowed(&h(None)));
+        assert!(ws_origin_allowed(&h(Some("null"))));
+        assert!(!ws_origin_allowed(&h(Some("https://evil.example"))));
+        assert!(!ws_origin_allowed(&h(Some("http://localhost:1994"))));
+    }
+
+    #[test]
+    fn rpc_origin_policy() {
+        assert!(rpc_origin_allowed(&h(None)));
+        assert!(!rpc_origin_allowed(&h(Some("null"))));
+        assert!(!rpc_origin_allowed(&h(Some("https://evil.example"))));
+    }
 }

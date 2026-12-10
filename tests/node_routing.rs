@@ -62,3 +62,33 @@ async fn follower_returns_leader_error_inline() {
     assert_eq!(resp.error, "plugin not connected");
     assert!(resp.data.is_none());
 }
+
+#[tokio::test]
+async fn rpc_rejects_requests_with_origin_header() {
+    use figma_mcp_rust::bridge::Bridge;
+    let app = figma_mcp_rust::leader::router(Bridge::new(), "test".into());
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        axum::serve(listener, app.into_make_service_with_connect_info::<SocketAddr>())
+            .await
+            .ok();
+    });
+    let c = reqwest::Client::new();
+    let body = json!({"tool":"get_metadata","nodeIds":[],"params":{}});
+    let r = c
+        .post(format!("http://{addr}/rpc"))
+        .header("Origin", "https://evil.example")
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(r.status(), 403);
+    let r = c
+        .post(format!("http://{addr}/rpc"))
+        .json(&body)
+        .send()
+        .await
+        .unwrap();
+    assert_ne!(r.status(), 403);
+}

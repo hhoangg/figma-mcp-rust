@@ -1,15 +1,22 @@
 {
-  "name": "Figma MCP Rust",
-  "id": "figma-mcp-rust",
+  "name": "Figma MCP Rust (patched)",
+  "id": "figma-mcp-rust-patched",
   "api": "1.0.0",
   "main": "dist/code.js",
   "ui": "dist/index.html",
   "permissions": [],
   "networkAccess": {
-    "allowedDomains": ["*"],
-    "reasoning": "The server host and port are user-configurable (defaults to ws://127.0.0.1:1994), so any origin must be allowed to support custom addresses"
+    "allowedDomains": [
+      "ws://localhost:1994"
+    ],
+    "reasoning": "Connects only to the local MCP server over WebSocket on localhost to read and edit the open document"
   },
   "documentAccess": "dynamic-page",
-  "editorType": ["figma", "dev"],
-  "capabilities": ["inspect"]
+  "editorType": [
+    "figma",
+    "dev"
+  ],
+  "capabilities": [
+    "inspect"
+  ]
 }
