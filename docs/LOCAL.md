@@ -16,7 +16,7 @@ cargo test
 ```
 
 ## Import plugin
-Figma Desktop → Plugins → Development → Import plugin from manifest… → chọn `plugin/dist/manifest.json`.
+Figma Desktop → Plugins → Development → Import plugin from manifest… → chọn `plugin/manifest.json` (sau khi đã build ra `plugin/dist`).
 
 ## Đăng ký MCP
 ```
