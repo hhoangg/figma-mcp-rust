@@ -1,4 +1,4 @@
-//! All 73 tool definitions in one declarative table.
+//! All 76 tool definitions in one declarative table.
 //!
 //! Each entry pairs an MCP tool description + JSON Schema with a `NodeIds`
 //! rule that determines how to split call args into `(nodeIDs, params)` before
@@ -537,6 +537,30 @@ pub static TOOLS: &[ToolDef] = &[
         description: "Remove prototype reactions from a node. Omit indices to remove all reactions. Provide a zero-based indices array to remove specific reactions (use get_reactions first to see current indices).",
         input_schema: remove_reactions_schema,
         node_ids: NodeIds::SingleField,
+        special: None,
+    },
+    // ── Comments (Figma REST API, run locally, need FIGMA_TOKEN) ───────────
+    // These never reach the plugin bridge: the handler runs them in-process
+    // (NodeIds::Local) and validate_rpc refuses them over /rpc.
+    ToolDef {
+        name: "list_comments",
+        description: "Read the feedback on a Figma file, or on one frame within it: comment threads (with replies, author, time, resolved state and a 'marked done' flag) AND Dev Mode annotations, which are a separate feature pinned to layers and are easy to miss. Uses the Figma REST API and needs a token (FIGMA_TOKEN or ~/.config/figma-mcp-rust/token); the plugin is not required. IMPORTANT: a URL copied off a selected frame carries node-id, and this tool scopes to that frame by default; threads elsewhere on the file are counted but not returned. Pass scope 'file' to read everything.",
+        input_schema: list_comments_schema,
+        node_ids: NodeIds::Local,
+        special: None,
+    },
+    ToolDef {
+        name: "get_comment_image",
+        description: "Render the layer a Figma comment is pinned to (by commentId) or a node directly (nodeId) and return it as an image. Uses the Figma REST API and needs a token. Costs real context and rate-limited Figma calls: use it only when the words are not enough (a spatial note like 'this spacing', or a pin on something that is not a frame). Drop scale below 1 for layout questions. Oversized renders are re-rendered smaller, at most 3 renders per call.",
+        input_schema: get_comment_image_schema,
+        node_ids: NodeIds::Local,
+        special: None,
+    },
+    ToolDef {
+        name: "mark_comment_done",
+        description: "Reply on a Figma comment thread (default 'Done') and add a white_check_mark reaction, so the author sees the feedback was handled. Uses the Figma REST API; needs a token with the Comments: write scope. This posts in the file as the token's owner, visible to everyone on it: only call it for threads the user asked you to mark done, after the work is actually done. Figma's API cannot resolve a thread; the user resolves it in Figma. A reply id acts on that reply's thread. Never edits the design.",
+        input_schema: mark_comment_done_schema,
+        node_ids: NodeIds::Local,
         special: None,
     },
 ];
@@ -1245,5 +1269,103 @@ fn remove_reactions_schema() -> Value {
             "indices": { "type": "array", "items": { "type": "number" } }
         },
         "required": ["nodeId"]
+    })
+}
+
+fn list_comments_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "file": {
+                "type": "string",
+                "description": "A Figma file URL (figma.com/design/<key>/..., also /file /proto /board /slides) or a bare file key."
+            },
+            "nodeId": {
+                "type": "string",
+                "description": "Scope to this frame, overriding the URL. Accepts '132:5' or '132-5'."
+            },
+            "scope": {
+                "type": "string",
+                "enum": ["auto", "file"],
+                "default": "auto",
+                "description": "'auto' (default): scope to nodeId, else the URL's node-id, else the whole file. 'file': whole file even when a frame was linked."
+            },
+            "since": {
+                "type": "string",
+                "description": "ISO 8601 timestamp. Only threads with any activity after it, including new replies to old threads."
+            },
+            "includeResolved": {
+                "type": "boolean",
+                "default": false,
+                "description": "Include resolved threads."
+            },
+            "includeAnnotations": {
+                "type": "boolean",
+                "default": true,
+                "description": "Include Dev Mode annotations pinned to layers (invisible to the comments API)."
+            }
+        },
+        "required": ["file"]
+    })
+}
+
+fn get_comment_image_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "file": {
+                "type": "string",
+                "description": "A Figma file URL or a bare file key."
+            },
+            "commentId": {
+                "type": "string",
+                "description": "Render whatever this comment is pinned to. Either this or nodeId is required; commentId wins when both are given."
+            },
+            "nodeId": {
+                "type": "string",
+                "description": "Render this node directly. Accepts '132:5' or the '132-5' form used in URLs."
+            },
+            "scale": {
+                "type": "number",
+                "default": 1,
+                "minimum": 0.01,
+                "maximum": 4,
+                "description": "Render scale, 0.01 to 4. Higher costs more context. Large renders are shrunk automatically."
+            },
+            "format": {
+                "type": "string",
+                "enum": ["png", "jpg"],
+                "default": "png",
+                "description": "Image format."
+            }
+        },
+        "required": ["file"]
+    })
+}
+
+fn mark_comment_done_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "file": {
+                "type": "string",
+                "description": "A Figma file URL or a bare file key."
+            },
+            "commentId": {
+                "type": "string",
+                "description": "The thread to mark, as list_comments prints it. A reply id works too and resolves to its thread."
+            },
+            "message": {
+                "type": "string",
+                "default": "Done",
+                "description": "The reply text. Keep it short; 'Done' unless the user gave other words. An empty string skips the reply."
+            },
+            "react": {
+                "type": "boolean",
+                "default": true,
+                "description": "Also add a white_check_mark reaction to the thread (skipped when already there)."
+            }
+        },
+        "required": ["file", "commentId"]
     })
 }

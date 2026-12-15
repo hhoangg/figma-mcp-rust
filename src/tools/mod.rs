@@ -22,6 +22,11 @@ pub enum NodeIds {
     SingleOptional,
     /// Pull `args["nodeIds"]` (array of strings) into `nodeIds`; rest into `params`.
     Multi,
+    /// The tool runs in-process against the Figma REST API (see [`crate::figma_rest`]).
+    /// The handler dispatches it before the generic pipeline, so it never reaches
+    /// the plugin bridge or the follower-to-leader `/rpc`. Its arguments are passed
+    /// through untouched.
+    Local,
 }
 
 /// Custom-handler hook for tools whose Rust-side behaviour differs from the plain forward
@@ -55,7 +60,7 @@ pub fn extract_node_ids(
     mut args: Map<String, Value>,
 ) -> (Vec<String>, Map<String, Value>) {
     match rule {
-        NodeIds::None => (Vec::new(), args),
+        NodeIds::None | NodeIds::Local => (Vec::new(), args),
         NodeIds::SingleField => {
             let id = args
                 .remove("nodeId")

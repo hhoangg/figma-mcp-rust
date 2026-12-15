@@ -1,4 +1,4 @@
-//! MCP `ServerHandler` implementation that exposes the 73 Figma tools and 12 prompts.
+//! MCP `ServerHandler` implementation that exposes the 76 Figma tools and 12 prompts.
 //!
 //! Tools and prompts are described declaratively in [`crate::tools::definitions`]
 //! and [`crate::prompts`] respectively; this file just adapts them to the rmcp traits.
@@ -15,13 +15,14 @@ use rmcp::model::{
 };
 use rmcp::service::{NotificationContext, RequestContext, RoleServer};
 
+use crate::figma_rest::{self, Block, Outcome};
 use crate::node::Node;
 use crate::prompts;
 use crate::schema::validate_rpc;
-use crate::tools::{self, extract_node_ids};
+use crate::tools::{self, extract_node_ids, NodeIds};
 
 /// Tool and prompt lists are compiled in and identical for every client, so
-/// 2026-07-28 peers may cache them (SEP-2549) instead of refetching 73 schemas.
+/// 2026-07-28 peers may cache them (SEP-2549) instead of refetching 76 schemas.
 const LIST_TTL_MS: u64 = 60 * 60 * 1000;
 
 #[derive(Clone)]
@@ -52,7 +53,10 @@ impl ServerHandler for Handler {
             "Figma MCP server with full read/write access through a companion Figma plugin. \
              The plugin must be running in Figma Desktop (Plugins > Development > figma-mcp-rust) \
              with its window open; until it connects, tool calls fail with 'plugin not connected'. \
-             Node IDs use colon format (e.g. 4029:12345). All write operations are undoable in Figma.",
+             Node IDs use colon format (e.g. 4029:12345). All write operations are undoable in Figma. \
+             The comment tools (list_comments, get_comment_image, mark_comment_done) use the Figma \
+             REST API instead: they need a token (FIGMA_TOKEN or ~/.config/figma-mcp-rust/token) \
+             but not the plugin.",
         )
     }
 
@@ -78,6 +82,13 @@ impl ServerHandler for Handler {
         };
 
         let args = request.arguments.unwrap_or_default();
+
+        // REST-backed tools run right here, in whichever process got the call:
+        // not through the bridge, not proxied to the leader, no plugin needed.
+        // This must stay ahead of the generic pipeline.
+        if matches!(def.node_ids, NodeIds::Local) {
+            return Ok(rest_result(figma_rest::call(def.name, args).await));
+        }
 
         // Special handlers do their own argument handling.
         if let Some(special) = def.special {
@@ -163,7 +174,7 @@ impl ServerHandler for Handler {
     }
 }
 
-/// The 73 schemas are built from `json!` literals, so build them once and hand
+/// The 76 schemas are built from `json!` literals, so build them once and hand
 /// out clones (name/description are borrowed, the schema is an `Arc`).
 fn tool_list() -> &'static Vec<Tool> {
     static CACHE: OnceLock<Vec<Tool>> = OnceLock::new();
@@ -190,4 +201,20 @@ fn text_result(text: String) -> CallToolResponse {
 
 fn error_result(msg: &str) -> CallToolResponse {
     CallToolResult::error(vec![ContentBlock::text(msg.to_string())]).into()
+}
+
+fn rest_result(outcome: Outcome) -> CallToolResponse {
+    let content = outcome
+        .blocks
+        .into_iter()
+        .map(|b| match b {
+            Block::Text(t) => ContentBlock::text(t),
+            Block::Image { data_base64, mime } => ContentBlock::image(data_base64, mime),
+        })
+        .collect();
+    if outcome.is_error {
+        CallToolResult::error(content).into()
+    } else {
+        CallToolResult::success(content).into()
+    }
 }

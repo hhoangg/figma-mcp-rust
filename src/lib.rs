@@ -1,6 +1,7 @@
 pub mod bridge;
 pub mod election;
 pub mod error;
+pub mod figma_rest;
 pub mod follower;
 pub mod handler;
 pub mod leader;

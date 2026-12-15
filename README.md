@@ -19,12 +19,12 @@ Figma MCP: Free, No Rate Limits
   <a href="https://github.com/alvinindra/figma-mcp-rust/stargazers"><img src="https://img.shields.io/github/stars/alvinindra/figma-mcp-rust?style=social" alt="GitHub stars" /></a>
 </p>
 
-Open-source Figma MCP server with full read/write access via plugin. No REST API, no rate limits. Turn text into designs and designs into real code. Works with Cursor, Claude, GitHub Copilot, Antigravity, and any MCP-compatible AI tool.
+Open-source Figma MCP server with full read/write access via plugin. The plugin tools use no REST API and have no rate limits; three optional comment tools use the REST API with a token. Turn text into designs and designs into real code. Works with Cursor, Claude, GitHub Copilot, Antigravity, and any MCP-compatible AI tool.
 
 **Highlights**
-- No Figma API token required
-- No rate limits, free plan friendly
-- **Read and Write** live Figma data via plugin bridge, 73 tools in total
+- No Figma API token required for the plugin tools (only the 3 comment tools need one)
+- No rate limits on the plugin tools, free plan friendly
+- **Read and Write** live Figma data via plugin bridge, 76 tools in total
 - Full design automation: styles, variables, components, prototypes, and content
 - Design strategies built in as MCP prompts, plus matching Claude Code skills
 
@@ -271,6 +271,67 @@ Serialized nodes carry `id`, `name`, `type`, `bounds` and `styles`, plus these f
 | `export_frames_to_pdf` | Export multiple frames as a single multi-page PDF file saved to disk |
 | `export_tokens` | Export design tokens (variables + paint styles) as JSON or CSS |
 
+### Comments (Figma REST API)
+
+These three tools read and answer review feedback. Unlike every other tool they use the
+**Figma REST API**, so they need a personal access token, but they do **not** need the Figma
+plugin to be connected. Everything else in this server keeps working without a token.
+
+| Tool | Description |
+|------|-------------|
+| `list_comments` | Comment threads (replies, author, time, resolved, "marked done") and Dev Mode annotations for a file or one frame; each comment is resolved to the layer it is pinned to (`[area]` for dragged regions) |
+| `get_comment_image` | Render the layer a comment is pinned to (or any node) and return it as an image |
+| `mark_comment_done` | Reply on a thread (default "Done") and add a `:white_check_mark:` reaction. Never edits the design |
+
+Example prompt: *"Read the open comments on https://www.figma.com/design/KEY/Name?node-id=132-5, fix what they ask for, then mark each thread done."*
+
+**`list_comments`**
+
+| Parameter | Description |
+|-----------|-------------|
+| `file` | Figma URL (`/design`, `/file`, `/proto`, `/board`, `/slides`) or a bare file key. Required |
+| `nodeId` | Scope to this frame (`132:5` or `132-5`); overrides the URL |
+| `scope` | `auto` (default): `nodeId`, else the URL's `node-id`, else the whole file. `file`: whole file |
+| `since` | ISO 8601; threads with any activity after it, including new replies on old threads |
+| `includeResolved` | Include resolved threads (default `false`) |
+| `includeAnnotations` | Include Dev Mode annotations (default `true`) |
+
+A scoped call includes the frame's descendants (not its ancestors), reports how many threads
+were left out, and reads annotations from the same payload.
+
+**`get_comment_image`**: `file` (required), `commentId` or `nodeId` (one is required; `commentId` wins), `scale` (0.01 to 4, default 1), `format` (`png` or `jpg`). Renders above about 400 KB are re-rendered smaller, at most 3 renders per call.
+
+**`mark_comment_done`**: `file` and `commentId` (required; a reply id resolves to its thread), `message` (reply text, default `Done`, empty string skips the reply), `react` (default `true`; skipped when the reaction is already there). Figma's API cannot resolve a thread, so the user still resolves it in Figma.
+
+#### Token setup
+
+1. In Figma open Settings > Security > Personal access tokens and create a token with the scopes
+   `File content: read` and `Comments: read` (add `Comments: write` for `mark_comment_done`).
+2. Provide it in one of two ways (the environment variable wins):
+   - set `FIGMA_TOKEN` in the environment of the MCP client process that starts this server, or
+   - write it to `~/.config/figma-mcp-rust/token` and run `chmod 600 ~/.config/figma-mcp-rust/token`.
+
+The token is read when one of these tools is called, never at startup, and it is sent only in
+the `X-Figma-Token` header. It is never logged or included in error messages.
+
+These tools run in the process that receives the MCP call, whether that process is the bridge
+leader or a follower. They are never proxied through the leader. So with a persistent
+leader (for example under a LaunchAgent) an environment variable set only for the MCP client
+is not visible to that leader, and it does not need to be: each client process uses its own
+environment. If your setup is unclear, use the token file, which works everywhere.
+
+#### Rate limits
+
+The file, nodes and images endpoints are Tier 1 (about 10 calls a minute on Starter Full seats);
+comments are Tier 2. Calls are kept minimal: `list_comments` makes 1 comments request plus 1
+batched nodes request (whole file, plus 1 file request for annotations) or 1 subtree request
+(scoped); `get_comment_image` makes 1 render plus 1 download per attempt. On a 429 the
+`Retry-After` value is shown, nothing is retried, and further comment-tool calls fail fast
+until it passes.
+
+The comment logic is ported from [ejun-9/figma-comments-mcp](https://github.com/ejun-9/figma-comments-mcp)
+(ISC license), rewritten in Rust.
+
 ### MCP Prompts
 
 | Prompt | Description |
@@ -298,6 +359,7 @@ Each prompt is also available as a Claude Code skill when the server is installe
 - [magic-spells/figma-mcp-bridge](https://github.com/magic-spells/figma-mcp-bridge)
 - [grab/cursor-talk-to-figma-mcp](https://github.com/grab/cursor-talk-to-figma-mcp)
 - [gethopp/figma-mcp-bridge](https://github.com/gethopp/figma-mcp-bridge)
+- [ejun-9/figma-comments-mcp](https://github.com/ejun-9/figma-comments-mcp), the TypeScript original of the comment tools (ISC)
 
 ---
 
@@ -305,7 +367,7 @@ Each prompt is also available as a Claude Code skill when the server is installe
 
 - **Memory-safe websocket bridge**: request/response correlation uses `tokio::sync::oneshot`
   instead of Go channels guarded by `sync.Once`, removing the send-on-closed-channel race.
-- **Declarative tool table**: all 73 tool registrations live in a single static array
+- **Declarative tool table**: all 76 tool registrations live in a single static array
   (`src/tools/definitions.rs`) instead of ~700 lines of repetitive Go handlers. New tools
   are added by appending one entry plus an optional JSON Schema builder.
 - **Structured logging via `tracing`**: every component emits per-target events
