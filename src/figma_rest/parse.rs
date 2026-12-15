@@ -209,6 +209,48 @@ pub fn parse_iso8601_millis(input: &str) -> Option<i64> {
     Some(secs * 1000 + millis)
 }
 
+/// Parse an HTTP-date in the IMF-fixdate form (`Wed, 21 Oct 2026 07:28:00 GMT`)
+/// into seconds since the Unix epoch. Used for a `Retry-After` that is not a
+/// number of seconds.
+pub fn parse_http_date(input: &str) -> Option<i64> {
+    let s = input.trim();
+    let rest = s.split_once(", ").map(|(_, r)| r).unwrap_or(s);
+    let mut parts = rest.split_whitespace();
+    let day: i64 = parts.next()?.parse().ok()?;
+    let month = match parts.next()? {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts.next()?.parse().ok()?;
+    let mut clock = parts.next()?.split(':');
+    let hour: i64 = clock.next()?.parse().ok()?;
+    let minute: i64 = clock.next()?.parse().ok()?;
+    let second: i64 = clock.next()?.parse().ok()?;
+    if parts.next()? != "GMT"
+        || parts.next().is_some()
+        || clock.next().is_some()
+        || !(1..=31).contains(&day)
+        || !(1000..=9999).contains(&year)
+        || hour > 23
+        || minute > 59
+        || second > 60
+    {
+        return None;
+    }
+    Some(days_from_civil(year, month, day) * 86_400 + hour * 3600 + minute * 60 + second)
+}
+
 /// Days since 1970-01-01 for a proleptic Gregorian date (Howard Hinnant's algorithm).
 fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     let y = if m <= 2 { y - 1 } else { y };
@@ -363,6 +405,19 @@ mod tests {
         assert!(parse_iso8601_millis("yesterday").is_none());
         assert!(parse_iso8601_millis("2026-13-01").is_none());
         assert!(parse_iso8601_millis("2026-08-05T25:00:00Z").is_none());
+    }
+
+    #[test]
+    fn http_dates() {
+        assert_eq!(parse_http_date("Thu, 01 Jan 1970 00:00:00 GMT"), Some(0));
+        assert_eq!(
+            parse_http_date("Wed, 21 Oct 2026 07:28:00 GMT").map(|s| s * 1000),
+            parse_iso8601_millis("2026-10-21T07:28:00Z")
+        );
+        assert!(parse_http_date("120").is_none());
+        assert!(parse_http_date("Wed, 21 Foo 2026 07:28:00 GMT").is_none());
+        assert!(parse_http_date("Wed, 21 Oct 2026 07:28:00 PST").is_none());
+        assert!(parse_http_date("").is_none());
     }
 
     #[test]

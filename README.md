@@ -299,14 +299,15 @@ Example prompt: *"Read the open comments on https://www.figma.com/design/KEY/Nam
 A scoped call includes the frame's descendants (not its ancestors), reports how many threads
 were left out, and reads annotations from the same payload.
 
-**`get_comment_image`**: `file` (required), `commentId` or `nodeId` (one is required; `commentId` wins), `scale` (0.01 to 4, default 1), `format` (`png` or `jpg`). Renders above about 400 KB are re-rendered smaller, at most 3 renders per call.
+**`get_comment_image`**: `file` (required), `commentId` or `nodeId` (one is required; `commentId` wins; a reply id uses its thread's pin), `scale` (0.01 to 4, default 1), `format` (`png` or `jpg`). Renders above about 400 KB are re-rendered smaller, at most 3 renders per call.
 
 **`mark_comment_done`**: `file` and `commentId` (required; a reply id resolves to its thread), `message` (reply text, default `Done`, empty string skips the reply), `react` (default `true`; skipped when the reaction is already there). Figma's API cannot resolve a thread, so the user still resolves it in Figma.
 
 #### Token setup
 
 1. In Figma open Settings > Security > Personal access tokens and create a token with the scopes
-   `File content: read` and `Comments: read` (add `Comments: write` for `mark_comment_done`).
+   `File content: read` (`file_content:read`) and `Comments: read` (`file_comments:read`); add
+   `Comments: write` (`file_comments:write`) for `mark_comment_done`.
 2. Provide it in one of two ways (the environment variable wins):
    - set `FIGMA_TOKEN` in the environment of the MCP client process that starts this server, or
    - write it to `~/.config/figma-mcp-rust/token` and run `chmod 600 ~/.config/figma-mcp-rust/token`.
@@ -327,7 +328,7 @@ comments are Tier 2. Calls are kept minimal: `list_comments` makes 1 comments re
 batched nodes request (whole file, plus 1 file request for annotations) or 1 subtree request
 (scoped); `get_comment_image` makes 1 render plus 1 download per attempt. On a 429 the
 `Retry-After` value is shown, nothing is retried, and further comment-tool calls fail fast
-until it passes.
+until it passes (at most 15 minutes; this server does not hold off longer than that).
 
 The comment logic is ported from [ejun-9/figma-comments-mcp](https://github.com/ejun-9/figma-comments-mcp)
 (ISC license), rewritten in Rust.

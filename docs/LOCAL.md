@@ -35,6 +35,6 @@ git push origin main
 3 tool `list_comments`, `get_comment_image`, `mark_comment_done` gọi Figma REST API (port ý tưởng từ https://github.com/ejun-9/figma-comments-mcp, ISC). Khác các tool còn lại:
 - Chạy cục bộ ngay trong process nhận lời gọi MCP (leader hoặc follower), không đi qua `/rpc` của leader, không cần plugin kết nối. `/rpc` từ chối các tên tool này.
 - Cần token. Thứ tự: biến môi trường `FIGMA_TOKEN`, rồi file `~/.config/figma-mcp-rust/token` (`chmod 600`). Token được đọc lúc gọi tool, không phải lúc khởi động, nên thiếu token chỉ làm 3 tool này báo lỗi, các tool khác vẫn chạy.
-- Scope token: `File content: read`, `Comments: read`, thêm `Comments: write` cho `mark_comment_done`.
+- Scope token: `File content: read` (`file_content:read`), `Comments: read` (`file_comments:read`), thêm `Comments: write` (`file_comments:write`) cho `mark_comment_done`.
 - LaunchAgent/leader chạy nền không thấy biến môi trường của client MCP; dùng file token là chắc nhất.
 - Rate limit: gặp 429 thì hiện `Retry-After`, không retry, các lần gọi sau fail nhanh cho tới khi hết hạn.

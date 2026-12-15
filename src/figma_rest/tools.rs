@@ -8,7 +8,8 @@
 //! - list_comments, whole file: 1 comments GET + 1 batched nodes GET (more only
 //!   past 50 ids) + 1 file GET for annotations.
 //! - get_comment_image: optional 1 comments GET, then per render attempt 1 images
-//!   GET + 1 CDN download (at most [`MAX_RENDER_ATTEMPTS`] attempts).
+//!   GET + 1 CDN download (at most [`MAX_RENDER_ATTEMPTS`] attempts; a render
+//!   over the download cap counts as an attempt and is retried smaller).
 //! - mark_comment_done: 1 comments GET + at most 1 reply POST + 1 reaction POST.
 
 use std::collections::HashMap;
@@ -166,7 +167,7 @@ pub async fn list_comments(
         // enough because only the node itself is read.
         let ids = pinned_node_ids(&threads);
         let mut resolved = HashMap::new();
-        let mut names_failed = false;
+        let mut names_error: Option<RestError> = None;
         for chunk in ids.chunks(NODES_BATCH) {
             let query = [("ids", chunk.join(",")), ("depth", "1".to_string())];
             match client
@@ -174,11 +175,16 @@ pub async fn list_comments(
                 .await
             {
                 Ok(resp) => resolved.extend(names_from_nodes(&resp)),
-                Err(_) => names_failed = true,
+                Err(e) => {
+                    names_error.get_or_insert(e);
+                }
             }
         }
-        if names_failed {
-            notes.push("Note: some layer names could not be resolved and show as \"?\".".into());
+        // Say why, so a 429 and its Retry-After are not hidden behind "?".
+        if let Some(e) = names_error {
+            notes.push(format!(
+                "Note: some layer names could not be resolved and show as \"?\": {e}"
+            ));
         }
         names = resolved;
 
@@ -197,7 +203,10 @@ pub async fn list_comments(
                         .map(collect_annotations)
                         .unwrap_or_default(),
                 ),
-                Err(_) => Annotations::Unreadable,
+                Err(e) => {
+                    notes.push(format!("Note: annotations: {e}"));
+                    Annotations::Unreadable
+                }
             }
         };
     }
@@ -322,7 +331,23 @@ pub async fn render_node(
     let mut attempts = 0;
     loop {
         attempts += 1;
-        let bytes = render_once(client, key, node_id, scale, format).await?;
+        let bytes = match render_once(client, key, node_id, scale, format).await {
+            Ok(b) => b,
+            // Bigger than the download cap: the size is unknown, so take the
+            // largest allowed step down instead of giving up.
+            Err(RestError::TooLarge(msg)) => {
+                match next_scale(scale, usize::MAX).filter(|_| attempts < MAX_RENDER_ATTEMPTS) {
+                    Some(s) => {
+                        scale = s;
+                        continue;
+                    }
+                    None => return Err(RestError::TooLarge(format!(
+                        "The render of {node_id} at scale {scale} is too large to download ({msg}). Pick a smaller layer or pass a lower scale."
+                    ))),
+                }
+            }
+            Err(e) => return Err(e),
+        };
         let next = if bytes.len() > MAX_IMAGE_BYTES && attempts < MAX_RENDER_ATTEMPTS {
             next_scale(scale, bytes.len())
         } else {
@@ -376,7 +401,8 @@ pub async fn get_comment_image(
     let (node_id, context) = if let Some(cid) = comment_id {
         let cid = path_safe_id(&cid).map_err(invalid)?.to_string();
         let comments = fetch_comments(client, &key).await?;
-        let target = comments.iter().find(|c| c.id == cid).ok_or_else(|| {
+        // Replies carry no pin; a reply id renders its thread's pin.
+        let target = resolve_thread_root(&comments, &cid).ok_or_else(|| {
             invalid(format!(
                 "No comment with id \"{cid}\" on this file. Run list_comments to get current ids."
             ))

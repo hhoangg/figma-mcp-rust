@@ -126,8 +126,13 @@ async fn mock_handler(
 
     if method == Method::POST {
         let v: Value = serde_json::from_slice(&body).unwrap_or(Value::Null);
+        let reaction_fails = path.starts_with("/files/REACTFAIL/") && path.ends_with("/reactions");
         m.posts.lock().unwrap().push((path, v));
-        return (StatusCode::OK, "{}").into_response();
+        if reaction_fails {
+            return (StatusCode::INTERNAL_SERVER_ERROR, "reaction boom").into_response();
+        }
+        // A real reaction POST answers 200 with an empty body.
+        return (StatusCode::OK, "").into_response();
     }
 
     let segs: Vec<&str> = path.trim_matches('/').split('/').collect();
@@ -135,6 +140,18 @@ async fn mock_handler(
         ["files", "RATE", "comments"] => (
             StatusCode::TOO_MANY_REQUESTS,
             [("retry-after", "120"), ("x-figma-plan-tier", "starter")],
+            "slow down",
+        )
+            .into_response(),
+        ["files", "CANVAS", "comments"] => axum::Json(json!({ "comments": [
+            {"id": "8", "message": "On the canvas", "parent_id": "",
+             "user": {"handle": "ca"}, "created_at": "2026-08-01T10:00:00.000Z",
+             "resolved_at": null, "client_meta": {"x": 5, "y": 6}, "reactions": []}
+        ]}))
+        .into_response(),
+        ["files", "NODES429", "nodes"] => (
+            StatusCode::TOO_MANY_REQUESTS,
+            [("retry-after", "30")],
             "slow down",
         )
             .into_response(),
@@ -172,11 +189,25 @@ async fn mock_handler(
             let scale: f64 = query_param(&uri, "scale")
                 .and_then(|s| s.parse().ok())
                 .unwrap_or(1.0);
-            let big = *key == "BIG" || scale >= 0.9;
-            let url = format!("http://{host}/cdn/{}", if big { "big" } else { "small" });
+            let target = match *key {
+                "HUGE" if scale >= 0.9 => "huge",
+                "REDIR" => "redirect",
+                "BIG" => "big",
+                _ if scale >= 0.9 => "big",
+                _ => "small",
+            };
+            let url = format!("http://{host}/cdn/{target}");
             axum::Json(json!({ "err": null, "images": { ids: url } })).into_response()
         }
         ["cdn", "big"] => vec![7u8; 600_000].into_response(),
+        // Over the 16 MB download cap.
+        ["cdn", "huge"] => vec![5u8; 17 * 1024 * 1024].into_response(),
+        // A redirect that would downgrade to plain http.
+        ["cdn", "redirect"] => (
+            StatusCode::FOUND,
+            [("location", format!("http://{host}/cdn/small"))],
+        )
+            .into_response(),
         ["cdn", "small"] => vec![9u8; 100_000].into_response(),
         _ => (StatusCode::NOT_FOUND, "no such route").into_response(),
     }
@@ -454,11 +485,11 @@ async fn render_attempts_are_capped_at_three() {
 #[tokio::test]
 async fn image_for_unpinned_or_missing_comment_is_an_error() {
     let (mock, client) = start_mock().await;
-    // Comment 2 is a reply with no pin.
+    // Comment 8 is pinned to the canvas, not a layer.
     let out = figma_rest::dispatch(
         &client,
         "get_comment_image",
-        &args(json!({"file": "KEY", "commentId": "2"})),
+        &args(json!({"file": "CANVAS", "commentId": "8"})),
     )
     .await;
     assert!(
@@ -481,6 +512,107 @@ async fn image_for_unpinned_or_missing_comment_is_an_error() {
         figma_rest::dispatch(&client, "get_comment_image", &args(json!({"file": "KEY"}))).await;
     assert!(out.is_error && text_of(&out).contains("commentId or nodeId"));
     assert_eq!(mock.count("GET /images/"), 0);
+}
+
+#[tokio::test]
+async fn image_for_a_reply_renders_its_thread_pin() {
+    let (mock, client) = start_mock().await;
+    // Comment 2 is a reply (no pin of its own) in thread 1, pinned to 10:2.
+    let out = figma_rest::dispatch(
+        &client,
+        "get_comment_image",
+        &args(json!({"file": "KEY", "commentId": "2", "scale": 0.5})),
+    )
+    .await;
+    let text = text_of(&out);
+    assert!(!out.is_error, "{text}");
+    assert!(text.contains("pinned to node 10:2"), "{text}");
+    assert!(mock.find("GET /images/KEY")[0].contains("ids=10%3A2"));
+}
+
+#[tokio::test]
+async fn render_over_the_download_cap_is_retried_smaller() {
+    let (mock, client) = start_mock().await;
+    let out = figma_rest::dispatch(
+        &client,
+        "get_comment_image",
+        &args(json!({"file": "HUGE", "nodeId": "10:3"})),
+    )
+    .await;
+    let text = text_of(&out);
+    assert!(!out.is_error, "{text}");
+    let renders = mock.find("GET /images/HUGE");
+    assert_eq!(renders.len(), 2, "{renders:?}");
+    assert!(renders[1].contains("scale=0.2"), "{renders:?}");
+    assert!(text.contains("instead of 1"), "{text}");
+}
+
+#[tokio::test]
+async fn render_download_never_follows_a_redirect_to_http() {
+    let (mock, client) = start_mock().await;
+    let out = figma_rest::dispatch(
+        &client,
+        "get_comment_image",
+        &args(json!({"file": "REDIR", "nodeId": "10:3"})),
+    )
+    .await;
+    let text = text_of(&out);
+    assert!(out.is_error, "{text}");
+    assert!(text.contains("302"), "{text}");
+    assert_eq!(
+        mock.count("GET /cdn/small"),
+        0,
+        "redirect must not be followed"
+    );
+}
+
+#[tokio::test]
+async fn whole_file_name_lookup_429_is_surfaced_not_hidden() {
+    let (mock, client) = start_mock().await;
+    let out =
+        figma_rest::dispatch(&client, "list_comments", &args(json!({"file": "NODES429"}))).await;
+    let text = text_of(&out);
+    // The comments themselves were read, so the call still succeeds...
+    assert!(!out.is_error, "{text}");
+    assert!(text.contains("1 · ana"), "{text}");
+    // ...but the 429 and its Retry-After are reported.
+    assert!(
+        text.contains("could not be resolved") && text.contains("Retry-After: 30"),
+        "{text}"
+    );
+    // The annotation read is skipped by the cooldown instead of hitting Figma again.
+    assert_eq!(
+        mock.log
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|l| *l == "GET /files/NODES429")
+            .count(),
+        0
+    );
+    assert!(
+        text.contains("Note: annotations:") && text.contains("Not calling the API again"),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn mark_done_reports_a_posted_reply_when_the_reaction_fails() {
+    let (mock, client) = start_mock().await;
+    let out = figma_rest::dispatch(
+        &client,
+        "mark_comment_done",
+        &args(json!({"file": "REACTFAIL", "commentId": "3"})),
+    )
+    .await;
+    let text = text_of(&out);
+    assert!(out.is_error, "{text}");
+    assert!(
+        text.contains("The reply was posted") && text.contains("reaction failed"),
+        "{text}"
+    );
+    assert!(text.contains("500"), "{text}");
+    assert_eq!(mock.posts.lock().unwrap().len(), 2);
 }
 
 #[tokio::test]
@@ -751,6 +883,21 @@ async fn handler_runs_comment_tools_locally_and_reads_the_token_lazily() {
         "{reply}"
     );
     assert!(!reply.contains("plugin not connected"), "{reply}");
+
+    // A plugin tool is unaffected by the missing token: it goes down the bridge
+    // path (and fails there, since no leader is running) without any token talk.
+    cw.write_all(
+        send(
+            json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{
+        "name":"get_selection","arguments":{}}}),
+        )
+        .as_bytes(),
+    )
+    .await
+    .unwrap();
+    let reply = lines.next_line().await.unwrap().expect("plugin call reply");
+    assert!(reply.contains("\"id\":4"), "{reply}");
+    assert!(!reply.contains("token"), "{reply}");
 
     // With the env var set the token is picked up at call time (no restart).
     std::env::set_var("FIGMA_TOKEN", FAKE_TOKEN);

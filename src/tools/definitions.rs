@@ -1319,7 +1319,7 @@ fn get_comment_image_schema() -> Value {
             },
             "commentId": {
                 "type": "string",
-                "description": "Render whatever this comment is pinned to. Either this or nodeId is required; commentId wins when both are given."
+                "description": "Render whatever this comment is pinned to (a reply id uses its thread's pin). Either this or nodeId is required; commentId wins when both are given."
             },
             "nodeId": {
                 "type": "string",

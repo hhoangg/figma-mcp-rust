@@ -4,7 +4,8 @@
 //! by `Debug`.
 
 use std::fmt;
-use std::path::PathBuf;
+use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -14,7 +15,7 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 use thiserror::Error;
 
-use super::parse::clip;
+use super::parse::{clip, parse_http_date};
 
 pub const DEFAULT_BASE: &str = "https://api.figma.com/v1";
 
@@ -85,17 +86,37 @@ pub fn token_file_path() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".config/figma-mcp-rust/token"))
 }
 
+/// A token is a few dozen bytes; never read more than this from the token file.
+const MAX_TOKEN_FILE_BYTES: u64 = 4096;
+
+/// Read the token file, but only if it is a regular file (after following a
+/// symlink), and only its first few KB, so a path pointing at a device, a FIFO
+/// or a huge file cannot hang or exhaust memory.
+pub fn read_token_file(path: &Path) -> Option<String> {
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut s = String::new();
+    std::fs::File::open(path)
+        .ok()?
+        .take(MAX_TOKEN_FILE_BYTES)
+        .read_to_string(&mut s)
+        .ok()?;
+    Some(s)
+}
+
 /// Read the token at call time, never at startup.
 pub fn load_token() -> Result<Token, RestError> {
     let env = std::env::var("FIGMA_TOKEN").ok();
-    let file = token_file_path().and_then(|p| std::fs::read_to_string(p).ok());
+    let file = token_file_path().and_then(|p| read_token_file(&p));
     pick_token(env.as_deref(), file.as_deref()).ok_or(RestError::MissingToken)
 }
 
 pub fn missing_token_message() -> String {
     "No Figma token found. These tools use the Figma REST API (the other tools do not need a token). \
 Create a personal access token at Figma > Settings > Security > Personal access tokens with the scopes \
-\"File content: read\" and \"Comments: read\" (mark_comment_done also needs \"Comments: write\"), then either \
+\"File content: read\" (file_content:read) and \"Comments: read\" (file_comments:read); mark_comment_done also needs \
+\"Comments: write\" (file_comments:write). Then either \
 set the FIGMA_TOKEN environment variable for the MCP client process that starts this server, or write the \
 token into ~/.config/figma-mcp-rust/token (chmod 600). The file works everywhere, including a persistent \
 background server."
@@ -119,6 +140,9 @@ pub enum RestError {
     /// Fail-fast while a previous 429 Retry-After is still running.
     #[error("{0}")]
     Cooldown(String),
+    /// A response body was larger than the cap for its kind.
+    #[error("{0}")]
+    TooLarge(String),
 }
 
 /// The rate-limit related response headers.
@@ -144,10 +168,23 @@ impl RateInfo {
         }
     }
 
+    /// Retry-After as delta-seconds (the form Figma sends).
     pub fn retry_after_secs(&self) -> Option<u64> {
         self.retry_after
             .as_deref()
             .and_then(|s| s.parse::<u64>().ok())
+    }
+
+    /// How long to stay quiet, given the current Unix time in seconds. Accepts
+    /// delta-seconds and the HTTP-date form; anything else gets the default.
+    pub fn cooldown_secs(&self, now_unix: i64) -> u64 {
+        if let Some(s) = self.retry_after_secs() {
+            return s;
+        }
+        match self.retry_after.as_deref().and_then(parse_http_date) {
+            Some(at) => (at - now_unix).max(0) as u64,
+            None => DEFAULT_COOLDOWN.as_secs(),
+        }
     }
 }
 
@@ -176,7 +213,7 @@ pub fn map_status(status: u16, rate: &RateInfo, body: &str) -> RestError {
             "Figma rejected the token (401). It has most likely expired or been revoked: create a new personal access token (Figma > Settings > Security) and update FIGMA_TOKEN or ~/.config/figma-mcp-rust/token. figd_ tokens are sent in the X-Figma-Token header, not as Authorization: Bearer (this server already does that).{said}"
         ),
         403 => format!(
-            "Figma refused the request (403). The token may be expired, may not have access to this file, or may lack a scope: reading needs \"File content: read\" and \"Comments: read\", mark_comment_done also needs \"Comments: write\". figd_ tokens are sent in the X-Figma-Token header, not as Authorization: Bearer.{said}"
+            "Figma refused the request (403). The token may be expired, may not have access to this file, or may lack a scope: reading needs \"File content: read\" (file_content:read) and \"Comments: read\" (file_comments:read), mark_comment_done also needs \"Comments: write\" (file_comments:write). figd_ tokens are sent in the X-Figma-Token header, not as Authorization: Bearer.{said}"
         ),
         404 => format!(
             "Not found (404). The file key or node id is wrong, or the token's account cannot see this file.{said}"
@@ -194,8 +231,15 @@ pub fn map_status(status: u16, rate: &RateInfo, body: &str) -> RestError {
             if let Some(t) = &rate.plan_tier {
                 extra.push_str(&format!(" Plan tier: {t}."));
             }
+            let until = match rate.retry_after_secs() {
+                Some(s) if s > MAX_COOLDOWN.as_secs() => format!(
+                    "for the next {} (this server's cap; Figma may still refuse calls after that)",
+                    human_duration(MAX_COOLDOWN.as_secs())
+                ),
+                _ => "until the wait is over".to_string(),
+            };
             format!(
-                "Rate limited by Figma (429). {wait}{extra} Not retrying; further calls to these tools fail fast until the wait is over.{said}"
+                "Rate limited by Figma (429). {wait}{extra} Not retrying; further calls to these tools fail fast {until}.{said}"
             )
         }
         _ => format!("Figma API error {status}.{said}"),
@@ -253,12 +297,26 @@ fn build_http(timeout: Duration, redirects: reqwest::redirect::Policy) -> reqwes
         .expect("reqwest client build")
 }
 
+/// Redirect policy for the signed-URL download: at most 3 hops, https only, so
+/// a redirect can never downgrade the image fetch to plain http.
+fn cdn_redirect_policy() -> reqwest::redirect::Policy {
+    reqwest::redirect::Policy::custom(|attempt| {
+        if attempt.previous().len() >= 3 {
+            attempt.error("too many redirects")
+        } else if attempt.url().scheme() != "https" {
+            attempt.stop()
+        } else {
+            attempt.follow()
+        }
+    })
+}
+
 static SHARED_COOLDOWN: Lazy<Arc<Cooldown>> = Lazy::new(|| Arc::new(Cooldown::default()));
 // The API client never follows redirects: a redirect could carry the token header elsewhere.
 static API_HTTP: Lazy<reqwest::Client> =
     Lazy::new(|| build_http(API_TIMEOUT, reqwest::redirect::Policy::none()));
 static CDN_HTTP: Lazy<reqwest::Client> =
-    Lazy::new(|| build_http(DOWNLOAD_TIMEOUT, reqwest::redirect::Policy::limited(3)));
+    Lazy::new(|| build_http(DOWNLOAD_TIMEOUT, cdn_redirect_policy()));
 
 pub struct FigmaClient {
     api: reqwest::Client,
@@ -292,7 +350,7 @@ impl FigmaClient {
     pub fn with_base(base: impl Into<String>, token: Token) -> Self {
         Self {
             api: build_http(API_TIMEOUT, reqwest::redirect::Policy::none()),
-            cdn: build_http(DOWNLOAD_TIMEOUT, reqwest::redirect::Policy::limited(3)),
+            cdn: build_http(DOWNLOAD_TIMEOUT, cdn_redirect_policy()),
             base: base.into().trim_end_matches('/').to_string(),
             token,
             cooldown: Arc::new(Cooldown::default()),
@@ -315,11 +373,12 @@ impl FigmaClient {
         let body = read_prefix(resp, ERROR_BODY_READ).await;
         let body = redact(&body, &self.token);
         if status.as_u16() == 429 {
-            self.cooldown.arm(
-                rate.retry_after_secs()
-                    .map(Duration::from_secs)
-                    .unwrap_or(DEFAULT_COOLDOWN),
-            );
+            let now = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            self.cooldown
+                .arm(Duration::from_secs(rate.cooldown_secs(now)));
         }
         Err(map_status(status.as_u16(), &rate, &body))
     }
@@ -384,7 +443,7 @@ fn net_error(e: reqwest::Error) -> RestError {
 
 async fn read_capped(mut resp: reqwest::Response, max: usize) -> Result<Vec<u8>, RestError> {
     let too_big = || {
-        RestError::Network(format!(
+        RestError::TooLarge(format!(
             "Response is larger than {} MB; refusing to read it.",
             max / (1024 * 1024)
         ))
@@ -515,6 +574,55 @@ mod tests {
     }
 
     #[test]
+    fn cooldown_secs_reads_seconds_and_http_dates() {
+        let now = 1_000_000;
+        assert_eq!(rate(Some("42")).cooldown_secs(now), 42);
+        // HTTP-date: the difference to now, never negative.
+        let at = parse_http_date("Wed, 21 Oct 2026 07:28:00 GMT").unwrap();
+        let r = rate(Some("Wed, 21 Oct 2026 07:28:00 GMT"));
+        assert_eq!(r.cooldown_secs(at - 90), 90);
+        assert_eq!(r.cooldown_secs(at + 90), 0);
+        // Garbage or missing: the default.
+        assert_eq!(
+            rate(Some("soon")).cooldown_secs(now),
+            DEFAULT_COOLDOWN.as_secs()
+        );
+        assert_eq!(rate(None).cooldown_secs(now), DEFAULT_COOLDOWN.as_secs());
+    }
+
+    #[test]
+    fn huge_retry_after_mentions_the_cap() {
+        let m = msg(map_status(429, &rate(Some("345600")), ""));
+        assert!(m.contains("about 4 days"), "{m}");
+        assert!(m.contains("for the next about 15 min"), "{m}");
+        let m = msg(map_status(429, &rate(Some("30")), ""));
+        assert!(m.contains("until the wait is over"), "{m}");
+    }
+
+    #[test]
+    fn token_file_is_read_safely() {
+        let dir =
+            std::env::temp_dir().join(format!("figma-mcp-rust-tokfile-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("token");
+        std::fs::write(&f, concat!("figd_", "FILEONLYNOTREAL\n")).unwrap();
+        assert_eq!(
+            pick_token(None, read_token_file(&f).as_deref()).unwrap().0,
+            concat!("figd_", "FILEONLYNOTREAL")
+        );
+        // A directory is not a token file.
+        assert!(read_token_file(&dir).is_none());
+        // A huge file is only read up to the cap.
+        std::fs::write(&f, "x".repeat(100_000)).unwrap();
+        let s = read_token_file(&f).unwrap();
+        assert_eq!(s.len() as u64, MAX_TOKEN_FILE_BYTES);
+        // A device is not a regular file.
+        #[cfg(unix)]
+        assert!(read_token_file(Path::new("/dev/zero")).is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn cooldown_is_capped() {
         let c = Cooldown::default();
         c.arm(Duration::from_secs(10 * 24 * 3600));
@@ -565,6 +673,12 @@ mod tests {
         assert!(m.contains("~/.config/figma-mcp-rust/token"), "{m}");
         assert!(
             m.contains("File content: read") && m.contains("Comments: write"),
+            "{m}"
+        );
+        assert!(
+            m.contains("file_content:read")
+                && m.contains("file_comments:read")
+                && m.contains("file_comments:write"),
             "{m}"
         );
         assert!(m.contains("other tools do not need a token"), "{m}");
