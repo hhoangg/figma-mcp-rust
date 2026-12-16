@@ -3,6 +3,7 @@
 //! header; it is never logged, never part of an error message and never printed
 //! by `Debug`.
 
+use std::ffi::OsString;
 use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -80,11 +81,64 @@ pub fn pick_token(env: Option<&str>, file: Option<&str>) -> Option<Token> {
         .or_else(|| file.and_then(Token::parse))
 }
 
-/// `$HOME/.config/figma-mcp-rust/token`
-pub fn token_file_path() -> Option<PathBuf> {
-    let home = std::env::var_os("HOME").filter(|h| !h.is_empty())?;
-    Some(PathBuf::from(home).join(".config/figma-mcp-rust/token"))
+/// The token file as shown to the user, per platform.
+pub fn token_file_display() -> &'static str {
+    if cfg!(windows) {
+        r"%USERPROFILE%\.config\figma-mcp-rust\token"
+    } else {
+        "~/.config/figma-mcp-rust/token"
+    }
 }
+
+/// Token file path from an environment lookup: `HOME`, then `USERPROFILE` (the
+/// Windows home), then nothing. Pure, so it is testable without touching the
+/// process environment.
+pub fn token_file_path_from(lookup: impl Fn(&str) -> Option<OsString>) -> Option<PathBuf> {
+    let home = ["HOME", "USERPROFILE"]
+        .iter()
+        .find_map(|k| lookup(k).filter(|v| !v.is_empty()))?;
+    Some(
+        PathBuf::from(home)
+            .join(".config")
+            .join("figma-mcp-rust")
+            .join("token"),
+    )
+}
+
+/// `$HOME/.config/figma-mcp-rust/token`, or under `%USERPROFILE%` on Windows.
+pub fn token_file_path() -> Option<PathBuf> {
+    token_file_path_from(|k| std::env::var_os(k))
+}
+
+/// True when group or other can read or write the file (any of the 0o077 bits).
+pub fn is_loose_mode(mode: u32) -> bool {
+    mode & 0o077 != 0
+}
+
+/// Log once per process when the token file is readable by other users. The
+/// file is still used. Only the path and mode are logged, never the content.
+#[cfg(unix)]
+fn warn_if_loose_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    static WARNED: std::sync::Once = std::sync::Once::new();
+    let Ok(meta) = std::fs::metadata(path) else {
+        return;
+    };
+    let mode = meta.permissions().mode() & 0o777;
+    if is_loose_mode(mode) {
+        WARNED.call_once(|| {
+            tracing::warn!(
+                "the Figma token file {} is accessible by other users (mode {:o}); run: chmod 600 {}",
+                path.display(),
+                mode,
+                path.display()
+            );
+        });
+    }
+}
+
+#[cfg(not(unix))]
+fn warn_if_loose_permissions(_path: &Path) {}
 
 /// A token is a few dozen bytes; never read more than this from the token file.
 const MAX_TOKEN_FILE_BYTES: u64 = 4096;
@@ -107,20 +161,35 @@ pub fn read_token_file(path: &Path) -> Option<String> {
 
 /// Read the token at call time, never at startup.
 pub fn load_token() -> Result<Token, RestError> {
-    let env = std::env::var("FIGMA_TOKEN").ok();
-    let file = token_file_path().and_then(|p| read_token_file(&p));
-    pick_token(env.as_deref(), file.as_deref()).ok_or(RestError::MissingToken)
+    // The environment variable wins; the file (and its permissions) is only
+    // consulted when it did not provide a usable token.
+    if let Some(t) = std::env::var("FIGMA_TOKEN")
+        .ok()
+        .as_deref()
+        .and_then(Token::parse)
+    {
+        return Ok(t);
+    }
+    let file = token_file_path().and_then(|p| {
+        let content = read_token_file(&p)?;
+        warn_if_loose_permissions(&p);
+        Some(content)
+    });
+    pick_token(None, file.as_deref()).ok_or(RestError::MissingToken)
 }
 
 pub fn missing_token_message() -> String {
-    "No Figma token found. These tools use the Figma REST API (the other tools do not need a token). \
+    let file_tip = if cfg!(windows) { "" } else { " (chmod 600)" };
+    format!(
+        "No Figma token found. These tools use the Figma REST API (the other tools do not need a token). \
 Create a personal access token at Figma > Settings > Security > Personal access tokens with the scopes \
 \"File content: read\" (file_content:read) and \"Comments: read\" (file_comments:read); mark_comment_done also needs \
 \"Comments: write\" (file_comments:write). Then either \
 set the FIGMA_TOKEN environment variable for the MCP client process that starts this server, or write the \
-token into ~/.config/figma-mcp-rust/token (chmod 600). The file works everywhere, including a persistent \
-background server."
-        .into()
+token into {}{file_tip}. The file works everywhere, including a persistent \
+background server.",
+        token_file_display()
+    )
 }
 
 #[derive(Debug, Error)]
@@ -210,7 +279,8 @@ pub fn map_status(status: u16, rate: &RateInfo, body: &str) -> RestError {
     };
     let message = match status {
         401 => format!(
-            "Figma rejected the token (401). It has most likely expired or been revoked: create a new personal access token (Figma > Settings > Security) and update FIGMA_TOKEN or ~/.config/figma-mcp-rust/token. figd_ tokens are sent in the X-Figma-Token header, not as Authorization: Bearer (this server already does that).{said}"
+            "Figma rejected the token (401). It has most likely expired or been revoked: create a new personal access token (Figma > Settings > Security) and update FIGMA_TOKEN or {}. figd_ tokens are sent in the X-Figma-Token header, not as Authorization: Bearer (this server already does that).{said}",
+            token_file_display()
         ),
         403 => format!(
             "Figma refused the request (403). The token may be expired, may not have access to this file, or may lack a scope: reading needs \"File content: read\" (file_content:read) and \"Comments: read\" (file_comments:read), mark_comment_done also needs \"Comments: write\" (file_comments:write). figd_ tokens are sent in the X-Figma-Token header, not as Authorization: Bearer.{said}"
@@ -239,7 +309,7 @@ pub fn map_status(status: u16, rate: &RateInfo, body: &str) -> RestError {
                 _ => "until the wait is over".to_string(),
             };
             format!(
-                "Rate limited by Figma (429). {wait}{extra} Not retrying; further calls to these tools fail fast {until}.{said}"
+                "Rate limited by Figma (429). {wait}{extra} Not retrying; further calls of the same kind (file and render calls, or comment calls) fail fast {until}.{said}"
             )
         }
         _ => format!("Figma API error {status}.{said}"),
@@ -278,11 +348,47 @@ impl Cooldown {
     pub fn check(&self) -> Result<(), RestError> {
         match self.remaining() {
             Some(left) => Err(RestError::Cooldown(format!(
-                "Figma rate limit: a previous call was answered with 429 and Retry-After. Not calling the API again for {} more second(s) ({}). Retry after that.",
+                "Figma rate limit: a previous call was answered with 429 and Retry-After. Not calling the API again for {} more second(s) ({}). Retry after that. Calls in the other rate-limit group (file and render calls versus comment calls) are not blocked.",
                 left.as_secs().max(1),
                 human_duration(left.as_secs().max(1))
             ))),
             None => Ok(()),
+        }
+    }
+}
+
+/// Figma rate-limits by tier, so a 429 on a Tier 1 call (files, nodes, images)
+/// must not block a Tier 2 comments call, and the other way round.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Bucket {
+    /// `/files/:key`, `/files/:key/nodes`, `/images/:key` and image downloads.
+    Files,
+    /// `/files/:key/comments...` and `/me`.
+    Comments,
+}
+
+impl Bucket {
+    pub fn for_path(path: &str) -> Bucket {
+        if path == "/me" || path.contains("/comments") {
+            Bucket::Comments
+        } else {
+            Bucket::Files
+        }
+    }
+}
+
+/// One circuit per [`Bucket`].
+#[derive(Debug, Default)]
+pub struct Cooldowns {
+    files: Cooldown,
+    comments: Cooldown,
+}
+
+impl Cooldowns {
+    pub fn get(&self, bucket: Bucket) -> &Cooldown {
+        match bucket {
+            Bucket::Files => &self.files,
+            Bucket::Comments => &self.comments,
         }
     }
 }
@@ -311,7 +417,7 @@ fn cdn_redirect_policy() -> reqwest::redirect::Policy {
     })
 }
 
-static SHARED_COOLDOWN: Lazy<Arc<Cooldown>> = Lazy::new(|| Arc::new(Cooldown::default()));
+static SHARED_COOLDOWN: Lazy<Arc<Cooldowns>> = Lazy::new(|| Arc::new(Cooldowns::default()));
 // The API client never follows redirects: a redirect could carry the token header elsewhere.
 static API_HTTP: Lazy<reqwest::Client> =
     Lazy::new(|| build_http(API_TIMEOUT, reqwest::redirect::Policy::none()));
@@ -323,7 +429,7 @@ pub struct FigmaClient {
     cdn: reqwest::Client,
     base: String,
     token: Token,
-    cooldown: Arc<Cooldown>,
+    cooldown: Arc<Cooldowns>,
 }
 
 impl fmt::Debug for FigmaClient {
@@ -353,16 +459,20 @@ impl FigmaClient {
             cdn: build_http(DOWNLOAD_TIMEOUT, cdn_redirect_policy()),
             base: base.into().trim_end_matches('/').to_string(),
             token,
-            cooldown: Arc::new(Cooldown::default()),
+            cooldown: Arc::new(Cooldowns::default()),
         }
     }
 
-    pub fn cooldown(&self) -> &Cooldown {
-        &self.cooldown
+    pub fn cooldown(&self, bucket: Bucket) -> &Cooldown {
+        self.cooldown.get(bucket)
     }
 
-    async fn send(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response, RestError> {
-        self.cooldown.check()?;
+    async fn send(
+        &self,
+        bucket: Bucket,
+        req: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, RestError> {
+        self.cooldown(bucket).check()?;
         let req = req.header("X-Figma-Token", self.token.header_value()?);
         let resp = req.send().await.map_err(net_error)?;
         let status = resp.status();
@@ -377,7 +487,7 @@ impl FigmaClient {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            self.cooldown
+            self.cooldown(bucket)
                 .arm(Duration::from_secs(rate.cooldown_secs(now)));
         }
         Err(map_status(status.as_u16(), &rate, &body))
@@ -389,7 +499,10 @@ impl FigmaClient {
         query: &[(&str, String)],
     ) -> Result<T, RestError> {
         let resp = self
-            .send(self.api.get(format!("{}{}", self.base, path)).query(query))
+            .send(
+                Bucket::for_path(path),
+                self.api.get(format!("{}{}", self.base, path)).query(query),
+            )
             .await?;
         let bytes = read_capped(resp, MAX_JSON_BYTES).await?;
         serde_json::from_slice(&bytes).map_err(|e| {
@@ -402,7 +515,10 @@ impl FigmaClient {
     /// POST a JSON body; the response body is ignored (a reaction answers 200 with none).
     pub async fn post_json(&self, path: &str, body: &Value) -> Result<(), RestError> {
         let resp = self
-            .send(self.api.post(format!("{}{}", self.base, path)).json(body))
+            .send(
+                Bucket::for_path(path),
+                self.api.post(format!("{}{}", self.base, path)).json(body),
+            )
             .await?;
         // Drain a small body so the connection can be reused; failures do not matter.
         let _ = read_prefix(resp, 1024).await;
@@ -416,7 +532,7 @@ impl FigmaClient {
                 "Figma returned a render URL that is not https; refusing to download it.".into(),
             ));
         }
-        self.cooldown.check()?;
+        self.cooldown(Bucket::Files).check()?;
         let resp = self.cdn.get(url).send().await.map_err(net_error)?;
         if !resp.status().is_success() {
             return Err(RestError::Network(format!(
@@ -667,10 +783,64 @@ mod tests {
     }
 
     #[test]
+    fn token_path_falls_back_from_home_to_userprofile() {
+        let env = |pairs: &'static [(&'static str, &'static str)]| {
+            move |k: &str| {
+                pairs
+                    .iter()
+                    .find(|(n, _)| *n == k)
+                    .map(|(_, v)| OsString::from(*v))
+            }
+        };
+        let tail = Path::new(".config").join("figma-mcp-rust").join("token");
+        // HOME wins when both are set.
+        assert_eq!(
+            token_file_path_from(env(&[("HOME", "/h"), ("USERPROFILE", "/u")])),
+            Some(Path::new("/h").join(&tail))
+        );
+        // Windows: no HOME, USERPROFILE is used.
+        assert_eq!(
+            token_file_path_from(env(&[("USERPROFILE", "/u")])),
+            Some(Path::new("/u").join(&tail))
+        );
+        // An empty HOME counts as unset.
+        assert_eq!(
+            token_file_path_from(env(&[("HOME", ""), ("USERPROFILE", "/u")])),
+            Some(Path::new("/u").join(&tail))
+        );
+        assert_eq!(token_file_path_from(env(&[])), None);
+        assert_eq!(token_file_path_from(env(&[("HOME", "")])), None);
+    }
+
+    #[test]
+    fn loose_modes_are_detected() {
+        assert!(!is_loose_mode(0o600));
+        assert!(!is_loose_mode(0o400));
+        assert!(is_loose_mode(0o644));
+        assert!(is_loose_mode(0o640));
+        assert!(is_loose_mode(0o604));
+        assert!(is_loose_mode(0o777));
+    }
+
+    #[test]
+    fn rate_limit_buckets_split_files_from_comments() {
+        for p in ["/files/K", "/files/K/nodes", "/images/K"] {
+            assert_eq!(Bucket::for_path(p), Bucket::Files, "{p}");
+        }
+        for p in ["/files/K/comments", "/files/K/comments/3/reactions", "/me"] {
+            assert_eq!(Bucket::for_path(p), Bucket::Comments, "{p}");
+        }
+        let c = Cooldowns::default();
+        c.get(Bucket::Files).arm(Duration::from_secs(30));
+        assert!(c.get(Bucket::Files).check().is_err());
+        assert!(c.get(Bucket::Comments).check().is_ok());
+    }
+
+    #[test]
     fn missing_token_message_explains_setup() {
         let m = RestError::MissingToken.to_string();
         assert!(m.contains("FIGMA_TOKEN"), "{m}");
-        assert!(m.contains("~/.config/figma-mcp-rust/token"), "{m}");
+        assert!(m.contains(token_file_display()), "{m}");
         assert!(
             m.contains("File content: read") && m.contains("Comments: write"),
             "{m}"

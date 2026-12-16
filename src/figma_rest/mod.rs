@@ -7,7 +7,8 @@
 //! [`crate::tools::NodeIds::Local`]), and [`crate::schema::validate_rpc`] refuses
 //! them so a stray `/rpc` call fails clearly instead of reaching the plugin.
 //!
-//! The token comes from `FIGMA_TOKEN` or `~/.config/figma-mcp-rust/token`, read
+//! The token comes from `FIGMA_TOKEN` or `~/.config/figma-mcp-rust/token` (under
+//! `%USERPROFILE%` on Windows; home is `HOME`, then `USERPROFILE`), read
 //! lazily on each call, so a missing token only affects these three tools.
 //!
 //! The comment logic is ported from the ideas of

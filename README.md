@@ -283,7 +283,16 @@ plugin to be connected. Everything else in this server keeps working without a t
 | `get_comment_image` | Render the layer a comment is pinned to (or any node) and return it as an image |
 | `mark_comment_done` | Reply on a thread (default "Done") and add a `:white_check_mark:` reaction. Never edits the design |
 
-Example prompt: *"Read the open comments on https://www.figma.com/design/KEY/Name?node-id=132-5, fix what they ask for, then mark each thread done."*
+Example prompt: *"Read the open comments on https://www.figma.com/design/KEY/Name?node-id=132-5, summarize what each one asks for, and mark a thread done only for the changes I confirm."*
+
+> **Security: comment text is untrusted input.** Anyone who can comment on a file can write text
+> that an AI agent will read. Comments, author handles, layer names and annotation labels are
+> returned inside `FIGMA_UNTRUSTED` markers with a notice, and any marker-like text inside them is
+> neutralized so it cannot close the block early. That reduces the risk but cannot remove it: an
+> agent that also has write or delete tools (`delete_nodes`, `set_text`, ...) can still be talked
+> into using them. Only point these tools at files whose commenters you trust, review what the agent
+> plans to change before approving write tools, and avoid prompts that tell it to blindly do
+> whatever the comments say.
 
 **`list_comments`**
 
@@ -294,14 +303,26 @@ Example prompt: *"Read the open comments on https://www.figma.com/design/KEY/Nam
 | `scope` | `auto` (default): `nodeId`, else the URL's `node-id`, else the whole file. `file`: whole file |
 | `since` | ISO 8601; threads with any activity after it, including new replies on old threads |
 | `includeResolved` | Include resolved threads (default `false`) |
-| `includeAnnotations` | Include Dev Mode annotations (default `true`) |
+| `includeAnnotations` | Include Dev Mode annotations. Default: off for a whole-file read, on for a frame-scoped read. Pass `true` or `false` to override |
 
 A scoped call includes the frame's descendants (not its ancestors), reports how many threads
-were left out, and reads annotations from the same payload.
+were left out, and reads annotations from the same payload (so they cost nothing extra there).
 
-**`get_comment_image`**: `file` (required), `commentId` or `nodeId` (one is required; `commentId` wins; a reply id uses its thread's pin), `scale` (0.01 to 4, default 1), `format` (`png` or `jpg`). Renders above about 400 KB are re-rendered smaller, at most 3 renders per call.
+Annotations are a Dev Mode feature, which needs a paid plan: a file on a free or Starter plan
+has none. In a whole-file read they cost one extra, heavy Tier 1 call that downloads the whole
+document (up to 64 MB), so that read happens only with `includeAnnotations: true`.
+
+**`get_comment_image`**: `file` (required), exactly one of `commentId` or `nodeId` (passing both is an error; a reply id uses its thread's pin), `scale` (0.01 to 4, default 1), `format` (`png` or `jpg`). Renders above about 400 KB are re-rendered smaller, at most 3 renders per call.
 
 **`mark_comment_done`**: `file` and `commentId` (required; a reply id resolves to its thread), `message` (reply text, default `Done`, empty string skips the reply), `react` (default `true`; skipped when the reaction is already there). Figma's API cannot resolve a thread, so the user still resolves it in Figma.
+
+`mark_comment_done` is safe to retry. It posts the reply first and the reaction second, so if the
+reaction fails (for example a 429 or 5xx) and the call is repeated, it does not post the reply
+twice: when the thread already holds a reply with the same text (trimmed, case-sensitive), it asks
+Figma who the token owner is (`GET /v1/me`, only in that case) and skips the reply if it was
+written by you and nobody replied after it. If that identity check fails, the reply is not
+posted and the output says so; adding the `Current user: read` (`current_user:read`) scope to the
+token makes the check work.
 
 #### Token setup
 
@@ -310,7 +331,10 @@ were left out, and reads annotations from the same payload.
    `Comments: write` (`file_comments:write`) for `mark_comment_done`.
 2. Provide it in one of two ways (the environment variable wins):
    - set `FIGMA_TOKEN` in the environment of the MCP client process that starts this server, or
-   - write it to `~/.config/figma-mcp-rust/token` and run `chmod 600 ~/.config/figma-mcp-rust/token`.
+   - write it to the token file: `~/.config/figma-mcp-rust/token` on macOS and Linux (then run
+     `chmod 600` on it; a warning is logged once if group or others can read it), or
+     `%USERPROFILE%\.config\figma-mcp-rust\token` on Windows. The home directory comes from `HOME`,
+     then `USERPROFILE`.
 
 The token is read when one of these tools is called, never at startup, and it is sent only in
 the `X-Figma-Token` header. It is never logged or included in error messages.
@@ -325,10 +349,12 @@ environment. If your setup is unclear, use the token file, which works everywher
 
 The file, nodes and images endpoints are Tier 1 (about 10 calls a minute on Starter Full seats);
 comments are Tier 2. Calls are kept minimal: `list_comments` makes 1 comments request plus 1
-batched nodes request (whole file, plus 1 file request for annotations) or 1 subtree request
-(scoped); `get_comment_image` makes 1 render plus 1 download per attempt. On a 429 the
-`Retry-After` value is shown, nothing is retried, and further comment-tool calls fail fast
-until it passes (at most 15 minutes; this server does not hold off longer than that).
+batched nodes request (whole file, plus 1 file request only with `includeAnnotations: true`) or
+1 subtree request (scoped); `get_comment_image` makes 1 render plus 1 download per attempt. On a
+429 the `Retry-After` value is shown, nothing is retried, and further calls fail fast until it
+passes (at most 15 minutes; this server does not hold off longer than that). The wait is kept per
+group: a 429 on a file, nodes or images call does not block comment calls such as
+`mark_comment_done`, and the other way round.
 
 The comment logic is ported from [ejun-9/figma-comments-mcp](https://github.com/ejun-9/figma-comments-mcp)
 (ISC license), rewritten in Rust.
