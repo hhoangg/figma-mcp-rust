@@ -11,8 +11,8 @@
 //!   GET + 1 CDN download (at most [`MAX_RENDER_ATTEMPTS`] attempts; a render
 //!   over the download cap counts as an attempt and is retried smaller).
 //! - mark_comment_done: 1 comments GET + at most 1 reply POST + 1 reaction POST,
-//!   plus 1 GET /me only when the thread already holds a reply with the same text
-//!   (so a retry after a failed reaction does not post the reply twice).
+//!   plus 1 GET /me only when the thread's newest reply has the same text (so a
+//!   retry after a failed reaction does not post the reply twice).
 //!
 //! Everything a comment author, a layer name or an annotation says is untrusted:
 //! outputs wrap it in markers with a notice (see `model::wrap_untrusted`).
@@ -542,10 +542,13 @@ fn thread_replies<'a>(comments: &'a [Comment], root: &Comment) -> Vec<&'a Commen
     r
 }
 
-/// True when a reply in the thread has exactly this text (trimmed, case-sensitive),
-/// whoever wrote it. Only then is it worth asking Figma who the token owner is.
-fn has_reply_with_text(replies: &[&Comment], text: &str) -> bool {
-    replies.iter().any(|c| c.message.trim() == text)
+/// The newest reply of the thread when it has exactly this text (trimmed,
+/// case-sensitive), whoever wrote it. Only then is it worth asking Figma who the
+/// token owner is. An older identical reply does not count: anything written
+/// after it (by anyone, including the token owner: "Done", then "reverted, sorry")
+/// makes a new reply a new statement, not a duplicate.
+fn latest_reply_with_text<'a>(replies: &[&'a Comment], text: &str) -> Option<&'a Comment> {
+    replies.last().copied().filter(|c| c.message.trim() == text)
 }
 
 /// Same person? Compare ids when both sides have one; handles are display names
@@ -558,17 +561,10 @@ fn same_user(author: &User, me: &User) -> bool {
     }
 }
 
-/// The token owner already posted this reply and nobody else has written since:
-/// a retry must not post it again. If someone else replied after it (for example
-/// "still broken"), a new identical reply is a new statement, not a duplicate.
+/// The token owner already posted this reply and nothing has been written since:
+/// a retry must not post it again.
 fn own_identical_reply_is_latest(replies: &[&Comment], text: &str, me: &User) -> bool {
-    match replies
-        .iter()
-        .rposition(|c| c.message.trim() == text && same_user(&c.user, me))
-    {
-        Some(i) => replies[i + 1..].iter().all(|c| same_user(&c.user, me)),
-        None => false,
-    }
+    latest_reply_with_text(replies, text).is_some_and(|c| same_user(&c.user, me))
 }
 
 pub async fn mark_comment_done(
@@ -600,10 +596,11 @@ pub async fn mark_comment_done(
     // a retry would post the reply twice. Look for our own earlier reply first.
     let mut reply = plan.reply.clone();
     let mut reply_already_there = false;
+    let mut reply_withheld = false;
     let mut notes: Vec<String> = Vec::new();
     if let Some(text) = &plan.reply {
         let replies = thread_replies(&comments, root);
-        if has_reply_with_text(&replies, text) {
+        if latest_reply_with_text(&replies, text).is_some() {
             match client.get_json::<User>("/me", &[]).await {
                 Ok(me) => {
                     if own_identical_reply_is_latest(&replies, text, &me) {
@@ -612,10 +609,12 @@ pub async fn mark_comment_done(
                     }
                 }
                 Err(e) => {
-                    // Cannot tell a retry from a coincidence: do not post.
+                    // The newest reply already says exactly this and its author
+                    // cannot be checked: most likely our own earlier attempt.
                     reply = None;
+                    reply_withheld = true;
                     notes.push(format!(
-                        "A reply with the same text is already in this thread and who wrote it could not be checked ({e}). The reply was NOT posted again, to avoid a duplicate. To post anyway, pass a different message; to enable the check, add the \"Current user: read\" (current_user:read) scope to the token."
+                        "The newest reply in this thread already has the same text and who wrote it could not be checked ({e}). The reply was NOT posted again, to avoid a duplicate. To post anyway, pass a different message; to enable the check, add the \"Current user: read\" (current_user:read) scope to the token."
                     ));
                 }
             }
@@ -669,6 +668,14 @@ pub async fn mark_comment_done(
         }
     }
     if done.is_empty() {
+        if reply_withheld {
+            // The caller asked for a reply, got none and nothing else happened:
+            // that is a failure, not a success with a footnote.
+            return Err(invalid(format!(
+                "Nothing was posted on thread {root_id}.\n{}",
+                notes.join("\n")
+            )));
+        }
         done.push("nothing was posted".into());
     }
 
@@ -819,10 +826,25 @@ mod tests {
         let c = thread();
         let replies = thread_replies(&c, &c[0]);
         assert_eq!(replies.len(), 2, "only replies of this thread");
-        assert!(has_reply_with_text(&replies, "Done"), "trimmed match");
-        assert!(!has_reply_with_text(&replies, "done"), "case-sensitive");
-
+        // "ok thanks" is newer than " Done ": an older identical reply is not a match.
+        assert!(latest_reply_with_text(&replies, "Done").is_none());
         let me = user("me1", "me");
+        assert!(
+            !own_identical_reply_is_latest(&replies, "Done", &me),
+            "our own later reply makes a new Done a new statement"
+        );
+        assert!(latest_reply_with_text(&replies, "ok thanks").is_some());
+
+        // Newest reply is " Done ": trimmed match, case-sensitive.
+        let mut c = thread();
+        c[2].created_at = "2026-01-01T12:00:00Z".into();
+        let replies = thread_replies(&c, &c[0]);
+        assert_eq!(replies.last().unwrap().id, "2");
+        assert!(
+            latest_reply_with_text(&replies, "Done").is_some(),
+            "trimmed"
+        );
+        assert!(latest_reply_with_text(&replies, "done").is_none(), "case");
         assert!(own_identical_reply_is_latest(&replies, "Done", &me));
         // Someone else's identical text is not ours: ids decide, not handles.
         assert!(!own_identical_reply_is_latest(
@@ -841,11 +863,8 @@ mod tests {
             "Done",
             &user("", "")
         ));
-        // A reply by another person after ours makes a new "Done" legitimate.
-        let mut c = thread();
-        c[2].user = user("a", "ana");
-        let replies = thread_replies(&c, &c[0]);
-        assert!(!own_identical_reply_is_latest(&replies, "Done", &me));
+        // No replies at all: nothing to match.
+        assert!(latest_reply_with_text(&[], "Done").is_none());
     }
 
     #[test]

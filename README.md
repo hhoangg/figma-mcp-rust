@@ -287,8 +287,9 @@ Example prompt: *"Read the open comments on https://www.figma.com/design/KEY/Nam
 
 > **Security: comment text is untrusted input.** Anyone who can comment on a file can write text
 > that an AI agent will read. Comments, author handles, layer names and annotation labels are
-> returned inside `FIGMA_UNTRUSTED` markers with a notice, and any marker-like text inside them is
-> neutralized so it cannot close the block early. That reduces the risk but cannot remove it: an
+> returned inside `FIGMA_UNTRUSTED` markers with a notice. Each response uses a new random id in
+> its markers, and marker-like text inside the data (including look-alike and zero-width tricks) is
+> neutralized, so it cannot close the block early. That reduces the risk but cannot remove it: an
 > agent that also has write or delete tools (`delete_nodes`, `set_text`, ...) can still be talked
 > into using them. Only point these tools at files whose commenters you trust, review what the agent
 > plans to change before approving write tools, and avoid prompts that tell it to blindly do
@@ -318,17 +319,20 @@ document (up to 64 MB), so that read happens only with `includeAnnotations: true
 
 `mark_comment_done` is safe to retry. It posts the reply first and the reaction second, so if the
 reaction fails (for example a 429 or 5xx) and the call is repeated, it does not post the reply
-twice: when the thread already holds a reply with the same text (trimmed, case-sensitive), it asks
-Figma who the token owner is (`GET /v1/me`, only in that case) and skips the reply if it was
-written by you and nobody replied after it. If that identity check fails, the reply is not
-posted and the output says so; adding the `Current user: read` (`current_user:read`) scope to the
-token makes the check work.
+twice: when the thread's newest reply has the same text (trimmed, case-sensitive), it asks Figma
+who the token owner is (`GET /v1/me`, only in that case) and skips the reply if you wrote it. An
+older identical reply with anything written after it does not count, so a new "Done" after
+"still broken" (or after your own "reverted") is posted. If the identity check fails, the reply is
+not posted and the output says so (an error when nothing else was done); adding the
+`Current user: read` (`current_user:read`) scope to the token makes the check work.
 
 #### Token setup
 
 1. In Figma open Settings > Security > Personal access tokens and create a token with the scopes
    `File content: read` (`file_content:read`) and `Comments: read` (`file_comments:read`); add
-   `Comments: write` (`file_comments:write`) for `mark_comment_done`.
+   `Comments: write` (`file_comments:write`) for `mark_comment_done`, and optionally
+   `Current user: read` (`current_user:read`) so `mark_comment_done` can tell its own earlier reply
+   from someone else's when retried.
 2. Provide it in one of two ways (the environment variable wins):
    - set `FIGMA_TOKEN` in the environment of the MCP client process that starts this server, or
    - write it to the token file: `~/.config/figma-mcp-rust/token` on macOS and Linux (then run
