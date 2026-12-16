@@ -71,6 +71,13 @@ pub fn validate_rpc(
     node_ids: &[String],
     params: &Map<String, Value>,
 ) -> Option<String> {
+    // REST-backed tools run locally in the process that receives the MCP call.
+    // They must never be forwarded to the plugin or accepted over /rpc.
+    if crate::figma_rest::is_rest_tool(tool) {
+        return Some(format!(
+            "{tool} runs locally against the Figma REST API and cannot be called through the bridge or /rpc"
+        ));
+    }
     match tool {
         // ─── Read tools ─────────────────────────────────────────────
         "get_node" | "get_reactions" | "create_component" => require_single_node_id(node_ids),

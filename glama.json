@@ -2,7 +2,7 @@
   "$schema": "https://glama.ai/mcp/schemas/server.json",
   "maintainers": ["alvinindra"],
   "name": "figma-mcp-rust",
-  "description": "Figma MCP server with full read/write access via plugin bridge. No API token, no rate limits. 73 tools for design automation written in Rust. Port of vkhanhqui/figma-mcp-go.",
+  "description": "Figma MCP server with full read/write access via plugin bridge. No API token and no rate limits for the plugin tools; 3 comment tools use the Figma REST API with a token. 76 tools for design automation written in Rust. Port of vkhanhqui/figma-mcp-go.",
   "license": "MIT",
   "tools": [
     { "name": "get_document", "description": "Full current page tree" },
@@ -77,6 +77,9 @@
     { "name": "set_effects", "description": "Apply drop shadow / blur effects directly on a node (no style required)" },
     { "name": "add_page", "description": "Add a new page to the document (optional name and index)" },
     { "name": "delete_page", "description": "Delete a page by ID or name (cannot delete the only page)" },
-    { "name": "rename_page", "description": "Rename a page by ID or current name" }
+    { "name": "rename_page", "description": "Rename a page by ID or current name" },
+    { "name": "list_comments", "description": "Comment threads and Dev Mode annotations for a file or one frame (Figma REST API, needs a token)" },
+    { "name": "get_comment_image", "description": "Render the layer a comment is pinned to as an image (Figma REST API, needs a token)" },
+    { "name": "mark_comment_done", "description": "Reply on a comment thread and add a done reaction (Figma REST API, needs a token with Comments: write)" }
   ]
 }
