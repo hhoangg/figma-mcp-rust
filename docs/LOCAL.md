@@ -49,3 +49,12 @@ git push origin main
 - `list_comments`: `includeAnnotations` mặc định tắt khi đọc cả file (quét cả page đang mở trong Figma), mặc định bật khi scope theo frame.
 - `mark_comment_done` retry an toàn: nếu reply MỚI NHẤT của thread có cùng nội dung và do chính chủ token viết (kiểm tra bằng `GET /v1/me`, chỉ khi reply mới nhất trùng; cần scope `current_user:read`) thì không post lại, chỉ thêm reaction. Reply trùng cũ hơn mà sau đó đã có reply khác thì vẫn post. Nếu `/me` lỗi thì không post (báo lỗi nếu không làm được gì khác).
 - Rate limit: chỉ còn endpoint comments (Tier 2) và `/me`. Gặp 429 thì hiện `Retry-After`, không retry, các lần gọi sau fail nhanh (tối đa 15 phút). Tier 1 bị khoá không ảnh hưởng 3 tool này; plugin đọc/render không có rate limit.
+
+## Thay ảnh tại chỗ (`set_image_fill`)
+Tool `set_image_fill` thay ảnh của node ĐÃ CÓ, giữ nguyên id, tên, vị trí, kích thước, bo góc, stroke, effect và thứ tự layer (trước đây phải clone node ảnh mới rồi xoá node cũ, làm đổi id và gãy comment/link).
+- Input: `nodeIds` (mảng, ≥ 1), đúng một trong `imagePath` (đường dẫn tuyệt đối PNG/JPEG, tối đa 10 MiB, kiểm tra magic bytes, giống `import_image`) hoặc `imageData` (base64), tuỳ chọn `scaleMode` (`FILL`, `FIT`, `CROP`, `TILE`).
+- `imagePath` được đọc và mã hoá base64 ngay trong process nhận lời gọi MCP (leader hoặc follower), nên follower không cần đọc file qua `/rpc`. `/rpc` của leader nhận body tới 32 MiB (mặc định 2 MiB của axum làm ảnh lớn từ follower bị 413).
+- Plugin gọi `figma.createImage` một lần, rồi với từng node: mọi paint `IMAGE` trong `fills` được đổi `imageHash` (paint khác, opacity, filter, rotation giữ nguyên); node chưa có paint ảnh thì `fills` thành đúng một paint ảnh (nếu node hỗ trợ `fills`, không thì báo lỗi cho node đó; text nhiều style `fills` mixed cũng báo lỗi).
+- `scaleMode` mặc định: giữ scaleMode ảnh hiện tại của từng node, không có thì `FILL`. Khi đổi sang mode khác, `imageTransform`/`scalingFactor` của mode cũ bị bỏ (Figma từ chối giá trị cũ); khi giữ nguyên mode thì giữ cả transform crop.
+- Kết quả: `{imageHash, updated, failed, results: [{nodeId, ok, error?, name, type, replaced, scaleMode}]}`. Một node lỗi không làm hỏng cả batch; `imageHash` dùng để đối chiếu với file.
+- Cần `cd plugin && bun run build` rồi reload plugin trong Figma (Plugins > Development > figma-mcp-rust), và một session Claude mới để thấy tool.

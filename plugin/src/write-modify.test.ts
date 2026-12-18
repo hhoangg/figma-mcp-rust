@@ -544,3 +544,152 @@ describe("find_replace_text", () => {
     await expect(handleWriteModifyRequest(makeRequest("find_replace_text", [], { find: "x" }))).rejects.toThrow("replace is required");
   });
 });
+
+// ── set_image_fill ────────────────────────────────────────────────────────────
+
+describe("set_image_fill", () => {
+  const IMG = "iVBORw0KGgo="; // base64 of the PNG magic bytes; the fake createImage does not decode
+  let createdImages: Uint8Array[];
+  let undoCount: number;
+
+  beforeEach(() => {
+    createdImages = [];
+    undoCount = 0;
+    const fig = (globalThis as any).figma;
+    fig.mixed = Symbol("mixed");
+    fig.createImage = (bytes: Uint8Array) => {
+      createdImages.push(bytes);
+      return { hash: "newhash" };
+    };
+    fig.commitUndo = () => { undoCount++; commitUndoCalled = true; };
+  });
+
+  const imagePaint = (extra: any = {}) => ({
+    type: "IMAGE", imageHash: "oldhash", scaleMode: "FILL", opacity: 1, visible: true, ...extra,
+  });
+
+  it("replaces the image hash and keeps the node and its other paints", async () => {
+    const solid = { type: "SOLID", color: { r: 1, g: 0, b: 0 }, opacity: 0.4 };
+    const node: any = {
+      id: "1:1", name: "Hero", type: "RECTANGLE", cornerRadius: 12, x: 5, y: 6,
+      fills: [solid, imagePaint({ opacity: 0.7, filters: { exposure: 0.2 }, rotation: 90 })],
+    };
+    mockNodes["1:1"] = node;
+    const res = await handleWriteModifyRequest(makeRequest("set_image_fill", ["1:1"], { imageData: IMG }));
+    expect(createdImages).toHaveLength(1);
+    expect(node.fills).toHaveLength(2);
+    expect(node.fills[0]).toEqual(solid);
+    expect(node.fills[1].imageHash).toBe("newhash");
+    expect(node.fills[1].opacity).toBe(0.7);
+    expect(node.fills[1].filters).toEqual({ exposure: 0.2 });
+    expect(node.fills[1].rotation).toBe(90);
+    expect(node.name).toBe("Hero");
+    expect(node.cornerRadius).toBe(12);
+    expect(res?.data.imageHash).toBe("newhash");
+    expect(res?.data.updated).toBe(1);
+    expect(res?.data.failed).toBe(0);
+    expect(res?.data.results[0]).toMatchObject({ nodeId: "1:1", ok: true, replaced: 1, scaleMode: "FILL" });
+    expect(undoCount).toBe(1);
+  });
+
+  it("keeps each node's current scaleMode by default and overrides it when given", async () => {
+    const a: any = { id: "1:1", fills: [imagePaint({ scaleMode: "FIT" })] };
+    const b: any = { id: "1:2", fills: [imagePaint({ scaleMode: "TILE", scalingFactor: 1 })] };
+    mockNodes["1:1"] = a;
+    mockNodes["1:2"] = b;
+    await handleWriteModifyRequest(makeRequest("set_image_fill", ["1:1", "1:2"], { imageData: IMG }));
+    expect(a.fills[0].scaleMode).toBe("FIT");
+    expect(b.fills[0].scaleMode).toBe("TILE");
+    expect(b.fills[0].scalingFactor).toBe(1);
+
+    const res = await handleWriteModifyRequest(makeRequest("set_image_fill", ["1:1", "1:2"], { imageData: IMG, scaleMode: "CROP" }));
+    expect(a.fills[0].scaleMode).toBe("CROP");
+    expect(b.fills[0].scaleMode).toBe("CROP");
+    // A transform of the old mode must not leak into the new one.
+    expect(b.fills[0].scalingFactor).toBeUndefined();
+    expect(b.fills[0].imageTransform).toEqual([[1, 0, 0], [0, 1, 0]]);
+    expect(res?.data.imageHash).toBe("newhash");
+  });
+
+  it("keeps the crop transform when the scaleMode does not change", async () => {
+    const transform = [[0.5, 0, 0.1], [0, 0.5, 0.2]];
+    const node: any = { id: "1:1", fills: [imagePaint({ scaleMode: "CROP", imageTransform: transform })] };
+    mockNodes["1:1"] = node;
+    await handleWriteModifyRequest(makeRequest("set_image_fill", ["1:1"], { imageData: IMG, scaleMode: "CROP" }));
+    expect(node.fills[0].imageTransform).toEqual(transform);
+  });
+
+  it("replaces every image paint of a node", async () => {
+    const node: any = { id: "1:1", fills: [imagePaint(), imagePaint({ imageHash: "other" })] };
+    mockNodes["1:1"] = node;
+    const res = await handleWriteModifyRequest(makeRequest("set_image_fill", ["1:1"], { imageData: IMG }));
+    expect(node.fills.map((f: any) => f.imageHash)).toEqual(["newhash", "newhash"]);
+    expect(res?.data.results[0].replaced).toBe(2);
+  });
+
+  it("gives a node without an image paint a single image fill, FILL by default", async () => {
+    const node: any = { id: "1:1", name: "Box", type: "FRAME", fills: [{ type: "SOLID", color: { r: 0, g: 0, b: 0 } }] };
+    const empty: any = { id: "1:2", name: "Empty", type: "RECTANGLE", fills: [] };
+    mockNodes["1:1"] = node;
+    mockNodes["1:2"] = empty;
+    const res = await handleWriteModifyRequest(makeRequest("set_image_fill", ["1:1", "1:2"], { imageData: IMG }));
+    expect(node.fills).toEqual([{ type: "IMAGE", imageHash: "newhash", scaleMode: "FILL" }]);
+    expect(empty.fills).toEqual([{ type: "IMAGE", imageHash: "newhash", scaleMode: "FILL" }]);
+    expect(res?.data.results[0]).toMatchObject({ ok: true, replaced: 0, scaleMode: "FILL" });
+  });
+
+  it("uses the requested scaleMode for a node that had no image", async () => {
+    const node: any = { id: "1:1", fills: [] };
+    mockNodes["1:1"] = node;
+    await handleWriteModifyRequest(makeRequest("set_image_fill", ["1:1"], { imageData: IMG, scaleMode: "TILE" }));
+    expect(node.fills).toEqual([{ type: "IMAGE", imageHash: "newhash", scaleMode: "TILE" }]);
+  });
+
+  it("reports nodes without fills, mixed fills and missing nodes without aborting the batch", async () => {
+    const good: any = { id: "1:1", fills: [imagePaint()] };
+    const group: any = { id: "1:2", type: "GROUP", children: [] };
+    const text: any = { id: "1:3", type: "TEXT", fills: (globalThis as any).figma.mixed };
+    mockNodes["1:1"] = good;
+    mockNodes["1:2"] = group;
+    mockNodes["1:3"] = text;
+    const res = await handleWriteModifyRequest(makeRequest("set_image_fill", ["9:9", "1:2", "1:3", "1:1"], { imageData: IMG }));
+    const r = res?.data.results;
+    expect(r.map((x: any) => x.ok)).toEqual([false, false, false, true]);
+    expect(r[0]).toMatchObject({ nodeId: "9:9", error: "Node not found" });
+    expect(r[1].error).toContain("does not support fills");
+    expect(r[2].error).toContain("mixed");
+    expect(good.fills[0].imageHash).toBe("newhash");
+    expect(text.fills).toBe((globalThis as any).figma.mixed);
+    expect(res?.data.updated).toBe(1);
+    expect(res?.data.failed).toBe(3);
+  });
+
+  it("turns a throwing node into an error result", async () => {
+    const locked: any = {
+      id: "1:1",
+      get fills() { return [imagePaint()]; },
+      set fills(_v: any) { throw new Error("node is locked"); },
+    };
+    const good: any = { id: "1:2", fills: [imagePaint()] };
+    mockNodes["1:1"] = locked;
+    mockNodes["1:2"] = good;
+    const res = await handleWriteModifyRequest(makeRequest("set_image_fill", ["1:1", "1:2"], { imageData: IMG }));
+    expect(res?.data.results[0]).toEqual({ nodeId: "1:1", ok: false, error: "node is locked" });
+    expect(res?.data.results[1].ok).toBe(true);
+  });
+
+  it("does not commit an undo step when nothing changed", async () => {
+    const res = await handleWriteModifyRequest(makeRequest("set_image_fill", ["9:9"], { imageData: IMG }));
+    expect(res?.data.updated).toBe(0);
+    expect(undoCount).toBe(0);
+  });
+
+  it("validates its input", async () => {
+    await expect(handleWriteModifyRequest(makeRequest("set_image_fill", [], { imageData: IMG }))).rejects.toThrow("nodeIds is required");
+    await expect(handleWriteModifyRequest(makeRequest("set_image_fill", ["1:1"], {}))).rejects.toThrow("imageData");
+    await expect(
+      handleWriteModifyRequest(makeRequest("set_image_fill", ["1:1"], { imageData: IMG, scaleMode: "STRETCH" })),
+    ).rejects.toThrow("scaleMode");
+    expect(createdImages).toHaveLength(0);
+  });
+});

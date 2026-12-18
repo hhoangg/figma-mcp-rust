@@ -305,3 +305,23 @@ fn set_effects_array_required() {
     )
     .is_some());
 }
+
+#[test]
+fn set_image_fill_validation() {
+    let ids = vec!["1:1".to_string(), "2:2".to_string()];
+    let ok = obj(json!({"imageData": "AAAA"}));
+    assert!(validate_rpc("set_image_fill", &ids, &ok).is_none());
+    // At least one valid node id.
+    assert!(validate_rpc("set_image_fill", &[], &ok).is_some());
+    assert!(validate_rpc("set_image_fill", &["bad".into()], &ok).is_some());
+    // The image is required (imagePath is resolved to imageData before validation).
+    assert!(validate_rpc("set_image_fill", &ids, &Map::new()).is_some());
+    assert!(validate_rpc("set_image_fill", &ids, &obj(json!({"imageData": ""}))).is_some());
+    // scaleMode is optional but restricted.
+    for mode in ["FILL", "FIT", "CROP", "TILE"] {
+        let p = obj(json!({"imageData": "AAAA", "scaleMode": mode}));
+        assert!(validate_rpc("set_image_fill", &ids, &p).is_none(), "{mode}");
+    }
+    let bad = obj(json!({"imageData": "AAAA", "scaleMode": "STRETCH"}));
+    assert!(validate_rpc("set_image_fill", &ids, &bad).is_some());
+}

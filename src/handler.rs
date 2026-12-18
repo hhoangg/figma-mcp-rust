@@ -1,4 +1,4 @@
-//! MCP `ServerHandler` implementation that exposes the 76 Figma tools and 12 prompts.
+//! MCP `ServerHandler` implementation that exposes the 77 Figma tools and 12 prompts.
 //!
 //! Tools and prompts are described declaratively in [`crate::tools::definitions`]
 //! and [`crate::prompts`] respectively; this file just adapts them to the rmcp traits.
@@ -22,7 +22,7 @@ use crate::schema::validate_rpc;
 use crate::tools::{self, extract_node_ids, NodeIds};
 
 /// Tool and prompt lists are compiled in and identical for every client, so
-/// 2026-07-28 peers may cache them (SEP-2549) instead of refetching 76 schemas.
+/// 2026-07-28 peers may cache them (SEP-2549) instead of refetching 77 schemas.
 const LIST_TTL_MS: u64 = 60 * 60 * 1000;
 
 #[derive(Clone)]
@@ -119,7 +119,7 @@ impl ServerHandler for Handler {
             }
         }
 
-        if def.name == "import_image" {
+        if matches!(def.name, "import_image" | "set_image_fill") {
             if let Err(err) = tools::resolve_image_path(&mut params) {
                 return Ok(error_result(&err));
             }
@@ -186,7 +186,7 @@ impl ServerHandler for Handler {
     }
 }
 
-/// The 76 schemas are built from `json!` literals, so build them once and hand
+/// The 77 schemas are built from `json!` literals, so build them once and hand
 /// out clones (name/description are borrowed, the schema is an `Arc`).
 fn tool_list() -> &'static Vec<Tool> {
     static CACHE: OnceLock<Vec<Tool>> = OnceLock::new();

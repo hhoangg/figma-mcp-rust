@@ -1,4 +1,4 @@
-//! All 76 tool definitions in one declarative table.
+//! All 77 tool definitions in one declarative table.
 //!
 //! Each entry pairs an MCP tool description + JSON Schema with a `NodeIds`
 //! rule that determines how to split call args into `(nodeIDs, params)` before
@@ -226,6 +226,13 @@ pub static TOOLS: &[ToolDef] = &[
         description: "Set the fill color on a single node (takes one nodeId, not an array). Use mode='append' to stack a new fill on top of existing fills instead of replacing them.",
         input_schema: set_fills_schema,
         node_ids: NodeIds::SingleField,
+        special: None,
+    },
+    ToolDef {
+        name: "set_image_fill",
+        description: "Replace the image of EXISTING nodes in place (one or many nodeIds), keeping node ids, names, position, size, corner radius, strokes, effects and layer order, so comments and links to the node survive. Every IMAGE fill of a node gets the new image (other fills, opacity, filters and visibility are kept); a node with no image fill gets a single image fill instead. Prefer imagePath (absolute path to a local PNG/JPEG, up to 10 MiB; the server reads and encodes it) over imageData (base64); pass exactly one. scaleMode (FILL, FIT, CROP, TILE) defaults to each node's current image scaleMode, else FILL. Returns the imageHash and one {nodeId, ok, error?} result per node; a bad node never aborts the batch.",
+        input_schema: set_image_fill_schema,
+        node_ids: NodeIds::Multi,
         special: None,
     },
     ToolDef {
@@ -838,6 +845,19 @@ fn set_fills_schema() -> Value {
             "opacity": { "type": "number" }, "mode": { "type": "string" }
         },
         "required": ["nodeId", "color"]
+    })
+}
+
+fn set_image_fill_schema() -> Value {
+    json!({
+        "type": "object",
+        "properties": {
+            "nodeIds": { "type": "array", "items": { "type": "string" }, "minItems": 1, "description": "Node IDs in colon format e.g. ['4029:12345']; their image is replaced in place" },
+            "imagePath": { "type": "string", "description": "Absolute path to a local PNG or JPEG file (max 10 MiB). Pass this or imageData." },
+            "imageData": { "type": "string", "description": "Base64 PNG/JPG. Use imagePath instead when the image is a local file." },
+            "scaleMode": { "type": "string", "enum": ["FILL", "FIT", "CROP", "TILE"], "description": "Default: keep each node's current image scaleMode, else FILL" }
+        },
+        "required": ["nodeIds"]
     })
 }
 

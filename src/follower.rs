@@ -60,6 +60,13 @@ impl Follower {
                 BridgeError::Send(format!("rpc call: {e}"))
             })?;
 
+        if !resp.status().is_success() && resp.status() != reqwest::StatusCode::BAD_REQUEST {
+            // The leader answers its own errors as JSON; anything else (413, 5xx
+            // from a proxy) has no RpcResponse body.
+            let status = resp.status();
+            warn!(target: "follower", "proxy {} leader answered {}", tool, status);
+            return Err(BridgeError::Send(format!("leader answered HTTP {status}")));
+        }
         let rpc: RpcResponse = resp
             .json()
             .await

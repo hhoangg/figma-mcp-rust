@@ -1,5 +1,5 @@
 import { getBounds } from "./serializers";
-import { makeSolidPaint, getParentNode, applyAutoLayout } from "./write-helpers";
+import { makeSolidPaint, getParentNode, applyAutoLayout, base64ToBytes } from "./write-helpers";
 
 export const handleWriteModifyRequest = async (request: any) => {
   switch (request.type) {
@@ -39,6 +39,71 @@ export const handleWriteModifyRequest = async (request: any) => {
         type: request.type,
         requestId: request.requestId,
         data: { id: node.id, name: node.name },
+      };
+    }
+
+    case "set_image_fill": {
+      const p = request.params || {};
+      const nodeIds: string[] = request.nodeIds || [];
+      if (nodeIds.length === 0) throw new Error("nodeIds is required");
+      if (!p.imageData) throw new Error("imageData (base64) is required");
+      const SCALE_MODES = ["FILL", "FIT", "CROP", "TILE"];
+      if (p.scaleMode && !SCALE_MODES.includes(p.scaleMode)) {
+        throw new Error(`scaleMode must be FILL, FIT, CROP, or TILE, got: ${p.scaleMode}`);
+      }
+      // Load the image once (throws on bytes Figma cannot decode, before any node changes).
+      const image = figma.createImage(base64ToBytes(p.imageData));
+      const results: any[] = [];
+      for (const nid of nodeIds) {
+        try {
+          const node = (await figma.getNodeByIdAsync(nid)) as any;
+          if (!node) { results.push({ nodeId: nid, ok: false, error: "Node not found" }); continue; }
+          if (!("fills" in node)) {
+            results.push({ nodeId: nid, ok: false, error: "Node does not support fills" });
+            continue;
+          }
+          const fills = node.fills;
+          if (fills === figma.mixed || typeof fills === "symbol") {
+            results.push({ nodeId: nid, ok: false, error: "Node has mixed fills (text with several styles); cannot set an image fill" });
+            continue;
+          }
+          const current: any[] = Array.isArray(fills) ? fills : [];
+          let replaced = 0;
+          let scaleMode: string = p.scaleMode || "FILL";
+          const next: any[] = current.map((paint: any) => {
+            if (paint.type !== "IMAGE") return paint;
+            replaced++;
+            const mode = p.scaleMode || paint.scaleMode || "FILL";
+            const out: any = { ...paint, imageHash: image.hash, scaleMode: mode };
+            if (mode !== paint.scaleMode) {
+              // imageTransform and scalingFactor only apply to the mode they were set for (and
+              // rotation does not apply to CROP); Figma rejects stale ones.
+              delete out.imageTransform;
+              delete out.scalingFactor;
+              if (mode === "CROP") delete out.rotation;
+              if (mode === "CROP") out.imageTransform = [[1, 0, 0], [0, 1, 0]];
+              if (mode === "TILE") out.scalingFactor = 0.5;
+            }
+            scaleMode = mode;
+            return out;
+          });
+          if (replaced === 0) {
+            // No image paint yet: the node gets a single image fill.
+            node.fills = [{ type: "IMAGE", imageHash: image.hash, scaleMode }];
+          } else {
+            node.fills = next;
+          }
+          results.push({ nodeId: nid, ok: true, name: node.name, type: node.type, replaced, scaleMode });
+        } catch (e: any) {
+          results.push({ nodeId: nid, ok: false, error: e && e.message ? String(e.message) : String(e) });
+        }
+      }
+      const updated = results.filter((r) => r.ok).length;
+      if (updated > 0) figma.commitUndo();
+      return {
+        type: request.type,
+        requestId: request.requestId,
+        data: { imageHash: image.hash, updated, failed: results.length - updated, results },
       };
     }
 

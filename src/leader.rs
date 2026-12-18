@@ -103,6 +103,10 @@ pub fn ws_origin_allowed(headers: &HeaderMap) -> bool {
     }
 }
 
+/// Largest `/rpc` request body. axum's 2 MiB default would reject a follower's
+/// base64-encoded image (a 10 MiB image is about 13.4 MB of JSON) with a 413.
+const RPC_BODY_LIMIT: usize = 32 * 1024 * 1024;
+
 /// Local patch: internal RPC is only used by follower processes (no Origin).
 pub fn rpc_origin_allowed(headers: &HeaderMap) -> bool {
     !headers.contains_key(header::ORIGIN)
@@ -111,7 +115,10 @@ pub fn rpc_origin_allowed(headers: &HeaderMap) -> bool {
 pub fn router(state_bridge: Bridge, version: String) -> Router {
     Router::new()
         .route("/ping", get(handle_ping))
-        .route("/rpc", post(handle_rpc))
+        .route(
+            "/rpc",
+            post(handle_rpc).layer(axum::extract::DefaultBodyLimit::max(RPC_BODY_LIMIT)),
+        )
         .route("/ws", get(handle_ws))
         .with_state(AppState {
             bridge: state_bridge,
@@ -239,5 +246,37 @@ mod tests {
         assert!(rpc_origin_allowed(&h(None)));
         assert!(!rpc_origin_allowed(&h(Some("null"))));
         assert!(!rpc_origin_allowed(&h(Some("https://evil.example"))));
+    }
+
+    #[tokio::test]
+    async fn rpc_accepts_a_body_larger_than_the_axum_default() {
+        let app = router(Bridge::new(), "test".into());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            axum::serve(
+                listener,
+                app.into_make_service_with_connect_info::<SocketAddr>(),
+            )
+            .await
+            .ok();
+        });
+        // 4 MiB of imageData is over the 2 MiB axum default. The call fails
+        // validation (bad scaleMode), which proves the body was parsed: a
+        // too-large body would be a 413 with no JSON.
+        let body = serde_json::json!({
+            "tool": "set_image_fill",
+            "nodeIds": ["1:1"],
+            "params": { "imageData": "A".repeat(4 * 1024 * 1024), "scaleMode": "STRETCH" }
+        });
+        let resp = reqwest::Client::new()
+            .post(format!("http://{addr}/rpc"))
+            .json(&body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let rpc: RpcResponse = resp.json().await.unwrap();
+        assert!(rpc.error.contains("scaleMode"), "{}", rpc.error);
     }
 }

@@ -404,6 +404,24 @@ pub fn validate_rpc(
             None
         }
 
+        "set_image_fill" => {
+            if let Some(m) = require_node_ids(node_ids) {
+                return Some(m);
+            }
+            if str_param(params, "imageData").unwrap_or("").is_empty() {
+                return Some("imagePath or imageData (base64) is required".into());
+            }
+            if let Some(sm) = str_param(params, "scaleMode") {
+                if !sm.is_empty() && !matches!(sm, "FILL" | "FIT" | "CROP" | "TILE") {
+                    return Some(format!(
+                        "scaleMode must be FILL, FIT, CROP, or TILE, got: {}",
+                        sm
+                    ));
+                }
+            }
+            None
+        }
+
         // ─── Style tools ────────────────────────────────────────────
         "create_paint_style" => {
             if str_param(params, "name").unwrap_or("").is_empty() {

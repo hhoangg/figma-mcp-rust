@@ -24,7 +24,7 @@ Open-source Figma MCP server with full read/write access via plugin. The plugin 
 **Highlights**
 - No Figma API token required for the plugin tools (only the 3 comment tools need one)
 - No rate limits on the plugin tools, free plan friendly
-- **Read and Write** live Figma data via plugin bridge, 76 tools in total
+- **Read and Write** live Figma data via plugin bridge, 77 tools in total
 - Full design automation: styles, variables, components, prototypes, and content
 - Design strategies built in as MCP prompts, plus matching Claude Code skills
 
@@ -135,7 +135,7 @@ Leave out the `type` field, because Antigravity rejects it. If the tools don't s
 | `create_rectangle` | Create a rectangle with optional fill and corner radius |
 | `create_ellipse` | Create an ellipse or circle |
 | `create_text` | Create a text node (font loaded automatically) |
-| `import_image` | Decode base64 image and place it as a rectangle fill |
+| `import_image` | Place an image (local `imagePath` or base64 `imageData`) as a rectangle fill |
 | `create_component` | Convert an existing FRAME node into a reusable component |
 | `create_section` | Create a Figma Section node to organise frames on a page |
 
@@ -145,6 +145,7 @@ Leave out the `type` field, because Antigravity rejects it. If the tools don't s
 |------|-------------|
 | `set_text` | Update text content of an existing TEXT node |
 | `set_fills` | Set solid fill color (hex) on a node |
+| `set_image_fill` | Replace the image of existing nodes in place (ids, names, layout, strokes and effects kept); takes `nodeIds`, `imagePath` or `imageData`, optional `scaleMode`, returns the `imageHash` and a per-node result |
 | `set_strokes` | Set solid stroke color and weight on a node |
 | `set_opacity` | Set opacity of one or more nodes (0 = transparent, 1 = opaque) |
 | `set_corner_radius` | Set corner radius, uniform or per-corner |

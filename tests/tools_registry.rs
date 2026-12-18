@@ -4,9 +4,9 @@ use figma_mcp_rust::tools;
 use std::collections::{BTreeSet, HashSet};
 
 #[test]
-fn registers_at_least_76_tools() {
+fn registers_at_least_77_tools() {
     let count = tools::all().len();
-    assert!(count >= 76, "expected at least 76 tools, got {count}");
+    assert!(count >= 77, "expected at least 77 tools, got {count}");
 }
 
 #[test]
@@ -103,4 +103,58 @@ fn snake_case_schema_properties_have_plugin_aliases() {
             );
         }
     }
+}
+
+/// `set_image_fill` takes an array of node ids and either imagePath or imageData.
+#[test]
+fn set_image_fill_is_registered_with_a_multi_node_schema() {
+    let def = tools::find("set_image_fill").expect("set_image_fill is registered");
+    assert!(matches!(def.node_ids, tools::NodeIds::Multi));
+    let schema = (def.input_schema)();
+    let props = schema["properties"].as_object().expect("properties");
+    for key in ["nodeIds", "imagePath", "imageData", "scaleMode"] {
+        assert!(props.contains_key(key), "missing property {key}");
+    }
+    assert_eq!(schema["required"], serde_json::json!(["nodeIds"]));
+}
+
+/// The server-side pipeline: ids are split out, imagePath becomes imageData in the
+/// receiving process and the params that reach validation are what the plugin reads.
+#[test]
+fn set_image_fill_params_resolve_image_path_before_validation() {
+    use figma_mcp_rust::schema::validate_rpc;
+    use serde_json::{json, Map, Value};
+
+    let file = std::env::temp_dir().join(format!("figma-mcp-fill-{}.png", std::process::id()));
+    std::fs::write(&file, [0x89, b'P', b'N', b'G', 1, 2, 3]).unwrap();
+    let args: Map<String, Value> = json!({
+        "nodeIds": ["1:2", "3:4"],
+        "imagePath": file.to_str().unwrap(),
+        "scaleMode": "FIT"
+    })
+    .as_object()
+    .unwrap()
+    .clone();
+
+    let def = tools::find("set_image_fill").unwrap();
+    let (ids, mut params) = tools::extract_node_ids(def.node_ids, args);
+    assert_eq!(ids, vec!["1:2".to_string(), "3:4".to_string()]);
+    assert!(params.get("nodeIds").is_none());
+    // Without resolving the path, the call is not valid yet.
+    assert!(validate_rpc("set_image_fill", &ids, &params).is_some());
+    tools::resolve_image_path(&mut params).unwrap();
+    tools::to_plugin_params(def.name, &mut params);
+    assert!(params.get("imagePath").is_none());
+    assert_eq!(params["imageData"], json!("iVBORwECAw=="));
+    assert_eq!(params["scaleMode"], json!("FIT"));
+    assert!(validate_rpc("set_image_fill", &ids, &params).is_none());
+
+    // Passing both an imagePath and imageData is refused.
+    let mut both: Map<String, Value> =
+        json!({"imagePath": file.to_str().unwrap(), "imageData": "AAAA"})
+            .as_object()
+            .unwrap()
+            .clone();
+    assert!(tools::resolve_image_path(&mut both).is_err());
+    let _ = std::fs::remove_file(&file);
 }
