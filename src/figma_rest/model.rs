@@ -1,6 +1,7 @@
-//! Figma REST response types and the pure logic built on them: pin resolution,
-//! subtree and annotation collection, thread grouping, scoping, the `since`
-//! filter and text rendering. Nothing in here touches the network.
+//! Comment types and the pure logic built on them: pin resolution, annotation
+//! parsing, thread grouping, scoping, the `since` filter and text rendering.
+//! Nothing in here touches the network or the plugin: node facts arrive as plain
+//! data (see `plugin.rs`).
 //!
 //! Ported from the ideas in <https://github.com/ejun-9/figma-comments-mcp> (ISC).
 
@@ -11,7 +12,9 @@ use regex::Regex;
 use serde::{Deserialize, Deserializer};
 use serde_json::Value;
 
+use super::links::{extract_links, NodeLink};
 use super::parse::{normalize_node_id, parse_iso8601_millis, short_time};
+use super::plugin::PluginNode;
 use crate::schema::valid_node_id;
 
 /// The reaction that `mark_comment_done` leaves and `list_comments` looks for.
@@ -78,6 +81,12 @@ impl Comment {
 
     pub fn pin(&self) -> Pin {
         Pin::from_meta(self.client_meta.as_ref())
+    }
+
+    /// The `x`/`y` of a canvas pin (a comment placed on the page, not on a layer).
+    pub fn canvas_point(&self) -> Option<(f64, f64)> {
+        let meta = self.client_meta.as_ref()?.as_object()?;
+        Some((meta.get("x")?.as_f64()?, meta.get("y")?.as_f64()?))
     }
 }
 
@@ -151,28 +160,27 @@ pub struct NodeInfo {
 pub struct Annotation {
     #[serde(default)]
     pub label: Option<String>,
+    /// Figma stores an annotation's text as either `label` or `labelMarkdown`.
+    #[serde(default, rename = "labelMarkdown")]
+    pub label_markdown: Option<String>,
     #[serde(default, deserialize_with = "null_default")]
     pub properties: Vec<AnnotationProperty>,
+}
+
+impl Annotation {
+    /// The annotation's text, if it has any.
+    pub fn text(&self) -> Option<&str> {
+        self.label
+            .as_deref()
+            .or(self.label_markdown.as_deref())
+            .filter(|l| !l.is_empty())
+    }
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct AnnotationProperty {
     #[serde(default, rename = "type", deserialize_with = "null_default")]
     pub r#type: String,
-}
-
-#[derive(Debug, Clone, Default, Deserialize)]
-pub struct NodeDoc {
-    #[serde(default, deserialize_with = "null_default")]
-    pub id: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub name: String,
-    #[serde(default, rename = "type", deserialize_with = "null_default")]
-    pub r#type: String,
-    #[serde(default, deserialize_with = "null_default")]
-    pub annotations: Vec<Annotation>,
-    #[serde(default, deserialize_with = "null_default")]
-    pub children: Vec<NodeDoc>,
 }
 
 #[derive(Debug, Clone)]
@@ -183,91 +191,70 @@ pub struct AnnotatedNode {
     pub annotations: Vec<Annotation>,
 }
 
-/// Response of `GET /files/:key/nodes`.
-#[derive(Debug, Deserialize)]
-pub struct NodesResponse {
-    #[serde(default, deserialize_with = "null_default")]
-    pub nodes: HashMap<String, Option<NodeEntry>>,
-}
-
-#[derive(Debug, Deserialize)]
-pub struct NodeEntry {
-    #[serde(default)]
-    pub document: Option<NodeDoc>,
-}
-
-/// Response of `GET /files/:key`.
-#[derive(Debug, Deserialize)]
-pub struct FileResponse {
-    #[serde(default)]
-    pub document: Option<NodeDoc>,
-}
-
-/// Every annotated node at or below `root`, in document order.
-pub fn collect_annotations(root: &NodeDoc) -> Vec<AnnotatedNode> {
-    let mut out = Vec::new();
-    // Explicit stack: children are pushed in reverse so they pop in order.
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        if !node.annotations.is_empty() {
-            out.push(AnnotatedNode {
-                node_id: node.id.clone(),
-                name: node.name.clone(),
-                r#type: node.r#type.clone(),
-                annotations: node.annotations.clone(),
-            });
-        }
-        stack.extend(node.children.iter().rev());
-    }
-    out
-}
-
-/// Every node inside `root`, including `root` itself, mapped to its name and type.
-///
-/// Descendants are included because a comment is pinned to whatever layer sat
-/// under the cursor, usually a button or text run several levels below the
-/// frame. Ancestors are deliberately not part of the result: a comment on the
-/// section around a frame is about the section.
-pub fn collect_subtree(root: &NodeDoc) -> HashMap<String, NodeInfo> {
-    let mut names = HashMap::new();
-    let mut stack = vec![root];
-    while let Some(node) = stack.pop() {
-        names.insert(
-            node.id.clone(),
-            NodeInfo {
-                name: node.name.clone(),
-                r#type: node.r#type.clone(),
-            },
-        );
-        stack.extend(node.children.iter());
-    }
-    names
-}
-
-/// Pull the requested node out of a `nodes` response. `None` when Figma has no
-/// such node (the entry is `null` or missing).
-pub fn scope_root<'a>(resp: &'a NodesResponse, id: &str) -> Option<&'a NodeDoc> {
-    resp.nodes
-        .get(id)
-        .and_then(|e| e.as_ref())
-        .and_then(|e| e.document.as_ref())
-}
-
-/// Names and types out of a batched `nodes` response (no descendants needed).
-pub fn names_from_nodes(resp: &NodesResponse) -> HashMap<String, NodeInfo> {
-    resp.nodes
+/// Names and types of the nodes the plugin found, by id.
+pub fn infos_from_plugin(nodes: &HashMap<String, PluginNode>) -> HashMap<String, NodeInfo> {
+    nodes
         .iter()
-        .filter_map(|(id, e)| {
-            let doc = e.as_ref()?.document.as_ref()?;
-            Some((
+        .map(|(id, n)| {
+            (
                 id.clone(),
                 NodeInfo {
-                    name: doc.name.clone(),
-                    r#type: doc.r#type.clone(),
+                    name: n.name.clone(),
+                    r#type: n.r#type.clone(),
                 },
-            ))
+            )
         })
         .collect()
+}
+
+/// Read the plugin's `get_annotations` answer: the scoped shape
+/// (`{nodeId, name, annotations: [{nodeId, name, type, annotation}]}`) or the
+/// page-wide one (`{annotatedNodes: [{nodeId, name, type, annotations}]}`).
+/// Annotated nodes keep the plugin's (document) order.
+pub fn annotated_from_plugin(data: &Value) -> Vec<AnnotatedNode> {
+    let text = |v: &Value, k: &str| {
+        v.get(k)
+            .and_then(|x| x.as_str())
+            .unwrap_or_default()
+            .to_string()
+    };
+    let parse = |v: &Value| serde_json::from_value::<Annotation>(v.clone()).ok();
+    let mut out: Vec<AnnotatedNode> = Vec::new();
+    if let Some(list) = data.get("annotatedNodes").and_then(|v| v.as_array()) {
+        for n in list {
+            let annotations: Vec<Annotation> = n
+                .get("annotations")
+                .and_then(|a| a.as_array())
+                .map(|a| a.iter().filter_map(parse).collect())
+                .unwrap_or_default();
+            if !annotations.is_empty() {
+                out.push(AnnotatedNode {
+                    node_id: text(n, "nodeId"),
+                    name: text(n, "name"),
+                    r#type: text(n, "type"),
+                    annotations,
+                });
+            }
+        }
+    }
+    if let Some(list) = data.get("annotations").and_then(|v| v.as_array()) {
+        for entry in list {
+            let Some(a) = entry.get("annotation").and_then(parse) else {
+                continue;
+            };
+            let id = text(entry, "nodeId");
+            match out.iter_mut().find(|n| n.node_id == id) {
+                Some(n) => n.annotations.push(a),
+                None => out.push(AnnotatedNode {
+                    node_id: id,
+                    name: text(entry, "name"),
+                    r#type: text(entry, "type"),
+                    annotations: vec![a],
+                }),
+            }
+        }
+    }
+    out
 }
 
 /// A thread: the root comment and its replies in chronological order.
@@ -278,6 +265,19 @@ pub struct Thread<'a> {
 }
 
 impl Thread<'_> {
+    /// Node links in the root comment and its replies, in order, without duplicates.
+    pub fn links(&self) -> Vec<NodeLink> {
+        let mut out: Vec<NodeLink> = Vec::new();
+        for c in std::iter::once(self.root).chain(self.replies.iter().copied()) {
+            for l in extract_links(&c.message) {
+                if !out.contains(&l) {
+                    out.push(l);
+                }
+            }
+        }
+        out
+    }
+
     /// A thread counts as new if the root OR any reply landed after `cutoff`.
     /// Filtering on the root alone would drop fresh replies to old threads.
     fn active_after(&self, cutoff: i64) -> bool {
@@ -320,34 +320,54 @@ pub fn filter_threads<'a>(threads: Vec<Thread<'a>>, f: ThreadFilter) -> Vec<Thre
         .collect()
 }
 
-/// Keep threads pinned to a node in `scope`; returns (kept, number left out).
+/// Is the thread about something inside the frame `scope`? True when its pinned
+/// node, or a node linked in its text (same file only), is the frame itself or
+/// one of its descendants. A comment on the section around a frame is about the
+/// section, so ancestors of the frame do not count.
+pub fn thread_in_scope(
+    t: &Thread<'_>,
+    file_key: &str,
+    scope: &str,
+    nodes: &HashMap<String, PluginNode>,
+) -> bool {
+    let inside = |id: &str| nodes.get(id).is_some_and(|n| n.is_within(scope));
+    t.root.pin().node_id().is_some_and(inside)
+        || t.links()
+            .iter()
+            .any(|l| l.is_in(file_key) && inside(&l.node_id))
+}
+
+/// Keep the threads about something inside `scope`; returns (kept, number left out).
 pub fn scope_threads<'a>(
     threads: Vec<Thread<'a>>,
-    scope: &HashMap<String, NodeInfo>,
+    file_key: &str,
+    scope: &str,
+    nodes: &HashMap<String, PluginNode>,
 ) -> (Vec<Thread<'a>>, usize) {
     let total = threads.len();
     let kept: Vec<_> = threads
         .into_iter()
-        .filter(|t| {
-            t.root
-                .pin()
-                .node_id()
-                .map(|id| scope.contains_key(id))
-                .unwrap_or(false)
-        })
+        .filter(|t| thread_in_scope(t, file_key, scope, nodes))
         .collect();
     let excluded = total - kept.len();
     (kept, excluded)
 }
 
-/// Unique node ids that threads are pinned to, in first-seen order.
-pub fn pinned_node_ids(threads: &[Thread<'_>]) -> Vec<String> {
+/// Unique ids of the nodes threads are pinned to or link to in `file_key`, in
+/// first-seen order. These are what the plugin is asked to describe.
+pub fn referenced_node_ids(threads: &[Thread<'_>], file_key: &str) -> Vec<String> {
     let mut seen = HashSet::new();
     let mut out = Vec::new();
     for t in threads {
-        if let Some(id) = t.root.pin().node_id() {
-            if seen.insert(id.to_string()) {
-                out.push(id.to_string());
+        let pinned = t.root.pin().node_id().map(str::to_string);
+        let linked = t
+            .links()
+            .into_iter()
+            .filter(|l| l.is_in(file_key))
+            .map(|l| l.node_id);
+        for id in pinned.into_iter().chain(linked) {
+            if seen.insert(id.clone()) {
+                out.push(id);
             }
         }
     }
@@ -359,7 +379,7 @@ pub fn pinned_node_ids(threads: &[Thread<'_>]) -> Vec<String> {
 pub enum Annotations {
     /// `includeAnnotations` was false.
     NotRequested,
-    /// The whole-file read failed; the call still succeeded.
+    /// The plugin could not provide them; the call still succeeded.
     Unreadable,
     Found(Vec<AnnotatedNode>),
 }
@@ -539,7 +559,7 @@ pub fn render_list(view: &ListView<'_>) -> String {
     }
     if matches!(view.annotations, Annotations::Unreadable) {
         lines.push(
-            "Annotations could not be read (the whole-file read failed); comments are complete."
+            "Annotations could not be read (the plugin could not provide them); comments are complete."
                 .into(),
         );
     }
@@ -584,8 +604,36 @@ pub fn render_list(view: &ListView<'_>) -> String {
                     }
                 }
             }
-            Pin::Canvas => lines.push("  on canvas (not pinned to a layer)".into()),
+            Pin::Canvas => lines.push(match root.canvas_point() {
+                Some((x, y)) => format!("  on canvas at ({x}, {y}) (not pinned to a layer)"),
+                None => "  on canvas (not pinned to a layer)".into(),
+            }),
             Pin::None => {}
+        }
+        let links = t.links();
+        if !links.is_empty() {
+            let shown: Vec<String> = links
+                .iter()
+                .map(|l| {
+                    if l.is_in(view.file_key) {
+                        let info = view.names.get(&l.node_id);
+                        format!(
+                            "{} \"{}\" {}",
+                            inline(&l.node_id),
+                            info.map(|i| inline(&i.name)).unwrap_or_else(|| "?".into()),
+                            info.map(|i| inline(&i.r#type))
+                                .unwrap_or_else(|| "?".into())
+                        )
+                    } else {
+                        format!(
+                            "{} (in other file {}, not resolved)",
+                            inline(&l.node_id),
+                            inline(&l.file_key)
+                        )
+                    }
+                })
+                .collect();
+            lines.push(format!("  linkedNodes: {}", shown.join("; ")));
         }
 
         lines.push(format!("  {}", one_line(&root.message)));
@@ -631,7 +679,7 @@ pub fn annotation_lines(nodes: &[AnnotatedNode]) -> Vec<String> {
             inline(&node.r#type)
         ));
         for a in &node.annotations {
-            let label = a.label.as_deref().filter(|l| !l.is_empty());
+            let label = a.text();
             if let Some(l) = label {
                 lines.push(format!("  {}", one_line(l)));
             }
@@ -719,29 +767,44 @@ mod tests {
         .comments
     }
 
-    fn tree() -> NodeDoc {
-        serde_json::from_value(json!({
-            "id": "0:1", "name": "Page", "type": "CANVAS",
-            "children": [{
-                "id": "10:1", "name": "Section", "type": "SECTION",
-                "children": [{
-                    "id": "10:2", "name": "Frame A", "type": "FRAME",
-                    "annotations": [
-                        {"label": "Use token\nspacing/4"},
-                        {"properties": [{"type": "width"}, {"type": "fills"}]},
-                        {}
-                    ],
-                    "children": [
-                        {"id": "10:3", "name": "image 21", "type": "RECTANGLE",
-                         "annotations": [{"label": "Crop me", "properties": [{"type": "width"}]}]},
-                        {"id": "10:4", "name": "Title", "type": "TEXT"}
-                    ]
-                }, {
-                    "id": "50:1", "name": "Frame B", "type": "FRAME"
-                }]
-            }]
-        }))
-        .unwrap()
+    fn pn(id: &str, name: &str, ty: &str, ancestors: &[&str]) -> PluginNode {
+        PluginNode {
+            id: id.into(),
+            found: true,
+            name: name.into(),
+            r#type: ty.into(),
+            page_id: None,
+            page_name: None,
+            ancestors: ancestors.iter().map(|a| a.to_string()).collect(),
+        }
+    }
+
+    /// Section 10:1 > Frame A 10:2 > (image 10:3, Title 10:4); Section > Frame B 50:1.
+    fn nodes() -> HashMap<String, PluginNode> {
+        [
+            pn("10:1", "Section", "SECTION", &[]),
+            pn("10:2", "Frame A", "FRAME", &["10:1"]),
+            pn("10:3", "image 21", "RECTANGLE", &["10:2", "10:1"]),
+            pn("10:4", "Title", "TEXT", &["10:2", "10:1"]),
+            pn("50:1", "Frame B", "FRAME", &["10:1"]),
+        ]
+        .into_iter()
+        .map(|n| (n.id.clone(), n))
+        .collect()
+    }
+
+    /// What the plugin's `get_annotations` answers for the whole page.
+    fn annotation_data() -> Value {
+        json!({"annotatedNodes": [
+            {"nodeId": "10:2", "name": "Frame A", "type": "FRAME", "annotations": [
+                {"label": "Use token\nspacing/4"},
+                {"properties": [{"type": "width"}, {"type": "fills"}]},
+                {}
+            ]},
+            {"nodeId": "10:3", "name": "image 21", "type": "RECTANGLE", "annotations": [
+                {"labelMarkdown": "Crop me", "properties": [{"type": "width"}]}
+            ]}
+        ]})
     }
 
     #[test]
@@ -770,50 +833,67 @@ mod tests {
     }
 
     #[test]
-    fn subtree_includes_descendants_and_excludes_ancestors() {
-        let t = tree();
-        let scoped = serde_json::from_value::<NodesResponse>(json!({
-            "nodes": {"10:2": {"document": {
-                "id": "10:2", "name": "Frame A", "type": "FRAME",
-                "children": [{"id": "10:3", "name": "image 21", "type": "RECTANGLE"}]
-            }}}
-        }))
-        .unwrap();
-        let root = scope_root(&scoped, "10:2").unwrap();
-        let names = collect_subtree(root);
-        assert!(names.contains_key("10:2"));
-        assert!(names.contains_key("10:3"));
+    fn scoping_uses_ancestry_and_keeps_the_frame_itself() {
+        let n = nodes();
+        assert!(n["10:3"].is_within("10:2"));
+        assert!(n["10:2"].is_within("10:2"), "the frame itself is in scope");
         assert!(
-            !names.contains_key("10:1"),
-            "ancestor section must be excluded"
+            !n["10:1"].is_within("10:2"),
+            "the section around the frame is not"
         );
-        assert!(!names.contains_key("0:1"));
-        // Whole-tree walk sees everything.
-        assert_eq!(collect_subtree(&t).len(), 6);
-    }
-
-    #[test]
-    fn scope_root_missing_or_null() {
-        let r = serde_json::from_value::<NodesResponse>(json!({"nodes": {"1:1": null, "2:2": {}}}))
-            .unwrap();
-        assert!(scope_root(&r, "1:1").is_none());
-        assert!(scope_root(&r, "2:2").is_none());
-        assert!(scope_root(&r, "3:3").is_none());
+        assert!(!n["50:1"].is_within("10:2"), "a sibling frame is not");
     }
 
     #[test]
     fn scoping_counts_excluded() {
         let c = comments();
-        let t = tree();
-        let frame = &t.children[0].children[0];
-        let names = collect_subtree(frame);
+        let nodes = nodes();
         let threads = filter_threads(group_threads(&c), ThreadFilter::default());
         // 1, 3, 4 (canvas) and 6 are unresolved roots; 5 is resolved.
         assert_eq!(threads.len(), 4);
-        let (kept, excluded) = scope_threads(threads, &names);
+        let (kept, excluded) = scope_threads(threads, "KEY", "10:2", &nodes);
         let ids: Vec<_> = kept.iter().map(|t| t.root.id.as_str()).collect();
         assert_eq!(ids, ["1", "3"]);
         assert_eq!(excluded, 2);
+    }
+
+    #[test]
+    fn a_linked_node_inside_the_frame_brings_its_thread_into_scope() {
+        let mut c = comments();
+        // Thread 6 is pinned to Frame B, but a reply links Title inside Frame A.
+        c.push(
+            serde_json::from_value(json!({
+                "id": "7", "message": "see https://www.figma.com/design/KEY/Name?node-id=10-4&t=1",
+                "parent_id": "6", "user": {"handle": "gi"}, "created_at": "2026-08-06T10:00:00Z"
+            }))
+            .unwrap(),
+        );
+        // Thread 4 (canvas) links a node of ANOTHER file whose id happens to match.
+        c[3].message = "https://www.figma.com/design/OTHER/Name?node-id=10-3".into();
+        let nodes = nodes();
+        let threads = filter_threads(group_threads(&c), ThreadFilter::default());
+        let (kept, _) = scope_threads(threads, "KEY", "10:2", &nodes);
+        let ids: Vec<_> = kept.iter().map(|t| t.root.id.as_str()).collect();
+        assert_eq!(
+            ids,
+            ["1", "3", "6"],
+            "link in a reply counts, other file does not"
+        );
+    }
+
+    #[test]
+    fn unfound_nodes_are_never_in_scope() {
+        let c = comments();
+        let threads = filter_threads(
+            group_threads(&c),
+            ThreadFilter {
+                include_resolved: true,
+                since: None,
+            },
+        );
+        // Thread 5 is pinned to 99:1, which the plugin does not know.
+        let (kept, _) = scope_threads(threads, "KEY", "10:2", &nodes());
+        assert!(kept.iter().all(|t| t.root.id != "5"));
     }
 
     #[test]
@@ -860,17 +940,32 @@ mod tests {
     }
 
     #[test]
-    fn collects_annotations_in_document_order() {
-        let ann = collect_annotations(&tree());
+    fn annotations_from_the_plugin_in_both_shapes() {
+        let ann = annotated_from_plugin(&annotation_data());
         let ids: Vec<_> = ann.iter().map(|a| a.node_id.as_str()).collect();
         assert_eq!(ids, ["10:2", "10:3"]);
+        assert_eq!(ann[1].annotations[0].text(), Some("Crop me"));
+        assert_eq!(ann[0].annotations[2].text(), None);
+
+        // Scoped shape: one entry per annotation, grouped per node.
+        let scoped = json!({"nodeId": "10:2", "name": "Frame A", "annotations": [
+            {"nodeId": "10:2", "name": "Frame A", "type": "FRAME", "annotation": {"label": "a"}},
+            {"nodeId": "10:3", "name": "image 21", "type": "RECTANGLE", "annotation": {"label": "b"}},
+            {"nodeId": "10:2", "name": "Frame A", "type": "FRAME", "annotation": {"label": "c"}}
+        ]});
+        let ann = annotated_from_plugin(&scoped);
+        assert_eq!(ann.len(), 2);
+        assert_eq!(ann[0].annotations.len(), 2);
+        assert_eq!(ann[1].r#type, "RECTANGLE");
+        assert!(annotated_from_plugin(&json!({"annotatedNodes": []})).is_empty());
+        assert!(annotated_from_plugin(&json!(null)).is_empty());
     }
 
     #[test]
     fn renders_threads_replies_pins_and_annotations() {
-        let c = comments();
-        let t = tree();
-        let names = collect_subtree(&t);
+        let mut c = comments();
+        c[1].message = "agreed, also https://www.figma.com/design/KEY/Name?node-id=10-4 and https://www.figma.com/design/ELSE/Name?node-id=7-8".into();
+        let names = infos_from_plugin(&nodes());
         let threads = filter_threads(
             group_threads(&c),
             ThreadFilter {
@@ -886,7 +981,7 @@ mod tests {
             threads,
             names: &names,
             excluded: 0,
-            annotations: Annotations::Found(collect_annotations(&t)),
+            annotations: Annotations::Found(annotated_from_plugin(&annotation_data())),
             include_resolved: true,
         };
         let out = render_list(&view);
@@ -899,7 +994,13 @@ mod tests {
         );
         assert!(out.contains("  on 10:2 \"Frame A\" FRAME\n"), "{out}");
         assert!(out.contains("  Too much space here"), "{out}");
-        assert!(out.contains("  ↳ bo: agreed"), "{out}");
+        assert!(out.contains("  ↳ bo: agreed, also "), "{out}");
+        assert!(
+            out.contains(
+                "  linkedNodes: 10:4 \"Title\" TEXT; 7:8 (in other file ELSE, not resolved)"
+            ),
+            "{out}"
+        );
         // Region pin on a non-frame.
         assert!(
             out.contains("  on 10:3 \"image 21\" RECTANGLE [area]"),
@@ -910,7 +1011,10 @@ mod tests {
             "{out}"
         );
         // Canvas pin.
-        assert!(out.contains("  on canvas (not pinned to a layer)"), "{out}");
+        assert!(
+            out.contains("  on canvas at (5, 6) (not pinned to a layer)"),
+            "{out}"
+        );
         // Unknown pinned node and resolved marker.
         assert!(
             out.contains("5 · ed · 2026-07-01 10:00 · resolved"),
@@ -981,6 +1085,22 @@ mod tests {
         let out = render_list(&view);
         assert!(out.contains("annotations could not be read"), "{out}");
         assert!(out.contains("Annotations could not be read"), "{out}");
+    }
+
+    #[test]
+    fn threads_without_links_print_no_linked_nodes_line() {
+        let c = comments();
+        let names = HashMap::new();
+        let view = ListView {
+            file_key: "KEY",
+            scope: None,
+            threads: group_threads(&c),
+            names: &names,
+            excluded: 0,
+            annotations: Annotations::NotRequested,
+            include_resolved: false,
+        };
+        assert!(!render_list(&view).contains("linkedNodes"));
     }
 
     const FAKE_END: &str = "<<<FIGMA_UNTRUSTED_END>>>";
@@ -1109,21 +1229,20 @@ mod tests {
     }
 
     #[test]
-    fn pinned_ids_are_unique() {
-        let c = comments();
+    fn referenced_ids_cover_pins_and_same_file_links_once() {
+        let mut c = comments();
+        c[1].message = "https://www.figma.com/design/KEY/N?node-id=10-4 https://www.figma.com/design/ELSE/N?node-id=7-8 https://www.figma.com/design/KEY/N?node-id=10-2".into();
         let threads = group_threads(&c);
-        assert_eq!(pinned_node_ids(&threads), ["10:2", "10:3", "99:1", "50:1"]);
+        assert_eq!(
+            referenced_node_ids(&threads, "KEY"),
+            ["10:2", "10:4", "10:3", "99:1", "50:1"]
+        );
     }
 
     #[test]
-    fn names_from_batched_nodes() {
-        let r = serde_json::from_value::<NodesResponse>(json!({"nodes": {
-            "1:1": {"document": {"id": "1:1", "name": "A", "type": "FRAME"}},
-            "2:2": null
-        }}))
-        .unwrap();
-        let names = names_from_nodes(&r);
-        assert_eq!(names.len(), 1);
-        assert_eq!(names["1:1"].name, "A");
+    fn plugin_nodes_become_name_info() {
+        let infos = infos_from_plugin(&nodes());
+        assert_eq!(infos["10:3"].name, "image 21");
+        assert_eq!(infos["10:3"].r#type, "RECTANGLE");
     }
 }

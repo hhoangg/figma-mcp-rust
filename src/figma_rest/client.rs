@@ -2,6 +2,11 @@
 //! and a Retry-After cooldown. The token only ever travels in the `X-Figma-Token`
 //! header; it is never logged, never part of an error message and never printed
 //! by `Debug`.
+//!
+//! The comment tools must stay off Figma's Tier 1 endpoints (file, nodes,
+//! images), which are rate limited per plan and can lock a Starter plan out for
+//! days. So this client refuses every path except the comments endpoints (Tier 2)
+//! and `/me`; see [`check_endpoint`]. Layer data comes from the plugin instead.
 
 use std::ffi::OsString;
 use std::fmt;
@@ -23,10 +28,8 @@ pub const DEFAULT_BASE: &str = "https://api.figma.com/v1";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const API_TIMEOUT: Duration = Duration::from_secs(60);
-const DOWNLOAD_TIMEOUT: Duration = Duration::from_secs(60);
-/// A whole-file read can be a few MB; this stops a runaway response.
-const MAX_JSON_BYTES: usize = 64 * 1024 * 1024;
-const MAX_DOWNLOAD_BYTES: usize = 16 * 1024 * 1024;
+/// A comments list is small; this stops a runaway response.
+const MAX_JSON_BYTES: usize = 32 * 1024 * 1024;
 /// Error bodies are only shown to the user, so read a small prefix.
 const ERROR_BODY_READ: usize = 4096;
 const ERROR_BODY_SHOWN: usize = 300;
@@ -182,9 +185,9 @@ pub fn load_token() -> Result<Token, RestError> {
 pub fn missing_token_message() -> String {
     let file_tip = if cfg!(windows) { "" } else { " (chmod 600)" };
     format!(
-        "No Figma token found. These tools use the Figma REST API (the other tools do not need a token). \
+        "No Figma token found. The comment tools use the Figma REST API for the comments only (the other tools do not need a token). \
 Create a personal access token at Figma > Settings > Security > Personal access tokens with the scopes \
-\"File content: read\" (file_content:read) and \"Comments: read\" (file_comments:read); mark_comment_done also needs \
+\"Comments: read\" (file_comments:read); mark_comment_done also needs \
 \"Comments: write\" (file_comments:write), and \"Current user: read\" (current_user:read) lets it tell its own earlier reply from someone else's. Then either \
 set the FIGMA_TOKEN environment variable for the MCP client process that starts this server, or write the \
 token into {}{file_tip}. The file works everywhere, including a persistent \
@@ -285,10 +288,10 @@ pub fn map_status(status: u16, rate: &RateInfo, body: &str) -> RestError {
             token_file_display()
         ),
         403 => format!(
-            "Figma refused the request (403). The token may be expired, may not have access to this file, or may lack a scope: reading needs \"File content: read\" (file_content:read) and \"Comments: read\" (file_comments:read), mark_comment_done also needs \"Comments: write\" (file_comments:write). figd_ tokens are sent in the X-Figma-Token header, not as Authorization: Bearer.{said}"
+            "Figma refused the request (403). The token may be expired, may not have access to this file, or may lack a scope: reading needs \"Comments: read\" (file_comments:read), mark_comment_done also needs \"Comments: write\" (file_comments:write). figd_ tokens are sent in the X-Figma-Token header, not as Authorization: Bearer.{said}"
         ),
         404 => format!(
-            "Not found (404). The file key or node id is wrong, or the token's account cannot see this file.{said}"
+            "Not found (404). The file key is wrong, or the token's account cannot see this file.{said}"
         ),
         429 => {
             let wait = match (&rate.retry_after, rate.retry_after_secs()) {
@@ -311,7 +314,7 @@ pub fn map_status(status: u16, rate: &RateInfo, body: &str) -> RestError {
                 _ => "until the wait is over".to_string(),
             };
             format!(
-                "Rate limited by Figma (429). {wait}{extra} Not retrying; further calls of the same kind (file and render calls, or comment calls) fail fast {until}.{said}"
+                "Rate limited by Figma (429). {wait}{extra} Not retrying; further comment calls fail fast {until}.{said}"
             )
         }
         _ => format!("Figma API error {status}.{said}"),
@@ -350,7 +353,7 @@ impl Cooldown {
     pub fn check(&self) -> Result<(), RestError> {
         match self.remaining() {
             Some(left) => Err(RestError::Cooldown(format!(
-                "Figma rate limit: a previous call was answered with 429 and Retry-After. Not calling the API again for {} more second(s) ({}). Retry after that. Calls in the other rate-limit group (file and render calls versus comment calls) are not blocked.",
+                "Figma rate limit: a previous call was answered with 429 and Retry-After. Not calling the API again for {} more second(s) ({}). Retry after that.",
                 left.as_secs().max(1),
                 human_duration(left.as_secs().max(1))
             ))),
@@ -359,39 +362,25 @@ impl Cooldown {
     }
 }
 
-/// Figma rate-limits by tier, so a 429 on a Tier 1 call (files, nodes, images)
-/// must not block a Tier 2 comments call, and the other way round.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Bucket {
-    /// `/files/:key`, `/files/:key/nodes`, `/images/:key` and image downloads.
-    Files,
-    /// `/files/:key/comments...` and `/me`.
-    Comments,
-}
-
-impl Bucket {
-    pub fn for_path(path: &str) -> Bucket {
-        if path == "/me" || path.contains("/comments") {
-            Bucket::Comments
-        } else {
-            Bucket::Files
-        }
-    }
-}
-
-/// One circuit per [`Bucket`].
-#[derive(Debug, Default)]
-pub struct Cooldowns {
-    files: Cooldown,
-    comments: Cooldown,
-}
-
-impl Cooldowns {
-    pub fn get(&self, bucket: Bucket) -> &Cooldown {
-        match bucket {
-            Bucket::Files => &self.files,
-            Bucket::Comments => &self.comments,
-        }
+/// Is this request allowed? Only the comments endpoints (Tier 2) and `/me`.
+///
+/// This is the structural guarantee that the comment tools never touch a Tier 1
+/// endpoint (`/files/:key`, `/files/:key/nodes`, `/images/:key`, ...): the check
+/// runs before anything is sent, whoever calls the client.
+pub fn check_endpoint(method: &str, path: &str) -> Result<(), RestError> {
+    let parts: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    let ok = match (method, parts.as_slice()) {
+        ("GET", ["me"]) => true,
+        ("GET" | "POST", ["files", key, "comments"]) => !key.is_empty(),
+        ("POST", ["files", key, "comments", id, "reactions"]) => !key.is_empty() && !id.is_empty(),
+        _ => false,
+    };
+    if ok {
+        Ok(())
+    } else {
+        Err(RestError::Invalid(format!(
+            "Refusing {method} {path}: the comment tools only call the comments endpoints, never a rate-limited file, nodes or images endpoint."
+        )))
     }
 }
 
@@ -405,33 +394,16 @@ fn build_http(timeout: Duration, redirects: reqwest::redirect::Policy) -> reqwes
         .expect("reqwest client build")
 }
 
-/// Redirect policy for the signed-URL download: at most 3 hops, https only, so
-/// a redirect can never downgrade the image fetch to plain http.
-fn cdn_redirect_policy() -> reqwest::redirect::Policy {
-    reqwest::redirect::Policy::custom(|attempt| {
-        if attempt.previous().len() >= 3 {
-            attempt.error("too many redirects")
-        } else if attempt.url().scheme() != "https" {
-            attempt.stop()
-        } else {
-            attempt.follow()
-        }
-    })
-}
-
-static SHARED_COOLDOWN: Lazy<Arc<Cooldowns>> = Lazy::new(|| Arc::new(Cooldowns::default()));
+static SHARED_COOLDOWN: Lazy<Arc<Cooldown>> = Lazy::new(|| Arc::new(Cooldown::default()));
 // The API client never follows redirects: a redirect could carry the token header elsewhere.
 static API_HTTP: Lazy<reqwest::Client> =
     Lazy::new(|| build_http(API_TIMEOUT, reqwest::redirect::Policy::none()));
-static CDN_HTTP: Lazy<reqwest::Client> =
-    Lazy::new(|| build_http(DOWNLOAD_TIMEOUT, cdn_redirect_policy()));
 
 pub struct FigmaClient {
     api: reqwest::Client,
-    cdn: reqwest::Client,
     base: String,
     token: Token,
-    cooldown: Arc<Cooldowns>,
+    cooldown: Arc<Cooldown>,
 }
 
 impl fmt::Debug for FigmaClient {
@@ -447,7 +419,6 @@ impl FigmaClient {
     pub fn from_environment() -> Result<Self, RestError> {
         Ok(Self {
             api: API_HTTP.clone(),
-            cdn: CDN_HTTP.clone(),
             base: DEFAULT_BASE.into(),
             token: load_token()?,
             cooldown: SHARED_COOLDOWN.clone(),
@@ -458,23 +429,18 @@ impl FigmaClient {
     pub fn with_base(base: impl Into<String>, token: Token) -> Self {
         Self {
             api: build_http(API_TIMEOUT, reqwest::redirect::Policy::none()),
-            cdn: build_http(DOWNLOAD_TIMEOUT, cdn_redirect_policy()),
             base: base.into().trim_end_matches('/').to_string(),
             token,
-            cooldown: Arc::new(Cooldowns::default()),
+            cooldown: Arc::new(Cooldown::default()),
         }
     }
 
-    pub fn cooldown(&self, bucket: Bucket) -> &Cooldown {
-        self.cooldown.get(bucket)
+    pub fn cooldown(&self) -> &Cooldown {
+        &self.cooldown
     }
 
-    async fn send(
-        &self,
-        bucket: Bucket,
-        req: reqwest::RequestBuilder,
-    ) -> Result<reqwest::Response, RestError> {
-        self.cooldown(bucket).check()?;
+    async fn send(&self, req: reqwest::RequestBuilder) -> Result<reqwest::Response, RestError> {
+        self.cooldown().check()?;
         let req = req.header("X-Figma-Token", self.token.header_value()?);
         let resp = req.send().await.map_err(net_error)?;
         let status = resp.status();
@@ -489,7 +455,7 @@ impl FigmaClient {
                 .duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs() as i64)
                 .unwrap_or(0);
-            self.cooldown(bucket)
+            self.cooldown()
                 .arm(Duration::from_secs(rate.cooldown_secs(now)));
         }
         Err(map_status(status.as_u16(), &rate, &body))
@@ -500,11 +466,9 @@ impl FigmaClient {
         path: &str,
         query: &[(&str, String)],
     ) -> Result<T, RestError> {
+        check_endpoint("GET", path)?;
         let resp = self
-            .send(
-                Bucket::for_path(path),
-                self.api.get(format!("{}{}", self.base, path)).query(query),
-            )
+            .send(self.api.get(format!("{}{}", self.base, path)).query(query))
             .await?;
         let bytes = read_capped(resp, MAX_JSON_BYTES).await?;
         serde_json::from_slice(&bytes).map_err(|e| {
@@ -516,33 +480,13 @@ impl FigmaClient {
 
     /// POST a JSON body; the response body is ignored (a reaction answers 200 with none).
     pub async fn post_json(&self, path: &str, body: &Value) -> Result<(), RestError> {
+        check_endpoint("POST", path)?;
         let resp = self
-            .send(
-                Bucket::for_path(path),
-                self.api.post(format!("{}{}", self.base, path)).json(body),
-            )
+            .send(self.api.post(format!("{}{}", self.base, path)).json(body))
             .await?;
         // Drain a small body so the connection can be reused; failures do not matter.
         let _ = read_prefix(resp, 1024).await;
         Ok(())
-    }
-
-    /// Download a signed render URL. The token is NOT sent to the CDN.
-    pub async fn download(&self, url: &str) -> Result<Vec<u8>, RestError> {
-        if !url.starts_with("https://") && !self.base.starts_with("http://") {
-            return Err(RestError::Invalid(
-                "Figma returned a render URL that is not https; refusing to download it.".into(),
-            ));
-        }
-        self.cooldown(Bucket::Files).check()?;
-        let resp = self.cdn.get(url).send().await.map_err(net_error)?;
-        if !resp.status().is_success() {
-            return Err(RestError::Network(format!(
-                "Failed to download the rendered image ({}).",
-                resp.status().as_u16()
-            )));
-        }
-        read_capped(resp, MAX_DOWNLOAD_BYTES).await
     }
 }
 
@@ -622,7 +566,7 @@ mod tests {
         let m = msg(map_status(403, &rate(None), "{\"err\":\"Forbidden\"}"));
         assert!(m.contains("403"), "{m}");
         assert!(
-            m.contains("File content: read") && m.contains("Comments: write"),
+            m.contains("Comments: read") && m.contains("Comments: write"),
             "{m}"
         );
         assert!(m.contains("Figma said: {\"err\":\"Forbidden\"}"), "{m}");
@@ -838,17 +782,30 @@ mod tests {
     }
 
     #[test]
-    fn rate_limit_buckets_split_files_from_comments() {
-        for p in ["/files/K", "/files/K/nodes", "/images/K"] {
-            assert_eq!(Bucket::for_path(p), Bucket::Files, "{p}");
+    fn only_comment_endpoints_and_me_are_allowed() {
+        for (m, p) in [
+            ("GET", "/files/K/comments"),
+            ("POST", "/files/K/comments"),
+            ("POST", "/files/K/comments/3/reactions"),
+            ("GET", "/me"),
+        ] {
+            assert!(check_endpoint(m, p).is_ok(), "{m} {p}");
         }
-        for p in ["/files/K/comments", "/files/K/comments/3/reactions", "/me"] {
-            assert_eq!(Bucket::for_path(p), Bucket::Comments, "{p}");
+        // Tier 1: files, nodes, images, anything else.
+        for (m, p) in [
+            ("GET", "/files/K"),
+            ("GET", "/files/K/nodes"),
+            ("GET", "/images/K"),
+            ("GET", "/files/K/components"),
+            ("GET", "/files/K/comments/3/reactions"),
+            ("GET", "/files//comments"),
+            ("POST", "/me"),
+            ("GET", "/files/K/comments/extra"),
+            ("DELETE", "/files/K/comments"),
+        ] {
+            let e = check_endpoint(m, p).unwrap_err().to_string();
+            assert!(e.contains("Refusing"), "{m} {p}: {e}");
         }
-        let c = Cooldowns::default();
-        c.get(Bucket::Files).arm(Duration::from_secs(30));
-        assert!(c.get(Bucket::Files).check().is_err());
-        assert!(c.get(Bucket::Comments).check().is_ok());
     }
 
     #[test]
@@ -857,15 +814,14 @@ mod tests {
         assert!(m.contains("FIGMA_TOKEN"), "{m}");
         assert!(m.contains(token_file_display()), "{m}");
         assert!(
-            m.contains("File content: read") && m.contains("Comments: write"),
+            m.contains("Comments: read") && m.contains("Comments: write"),
             "{m}"
         );
         assert!(
-            m.contains("file_content:read")
-                && m.contains("file_comments:read")
-                && m.contains("file_comments:write"),
+            m.contains("file_comments:read") && m.contains("file_comments:write"),
             "{m}"
         );
+        assert!(!m.contains("file_content"), "{m}");
         assert!(m.contains("other tools do not need a token"), "{m}");
         assert!(m.contains("current_user:read"), "{m}");
     }

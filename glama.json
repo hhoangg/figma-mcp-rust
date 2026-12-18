@@ -78,8 +78,8 @@
     { "name": "add_page", "description": "Add a new page to the document (optional name and index)" },
     { "name": "delete_page", "description": "Delete a page by ID or name (cannot delete the only page)" },
     { "name": "rename_page", "description": "Rename a page by ID or current name" },
-    { "name": "list_comments", "description": "Comment threads and Dev Mode annotations for a file or one frame (Figma REST API, needs a token)" },
-    { "name": "get_comment_image", "description": "Render the layer a comment is pinned to as an image (Figma REST API, needs a token)" },
+    { "name": "list_comments", "description": "Comment threads and Dev Mode annotations for a file or one frame (comments via REST with a token, layer data via the plugin)" },
+    { "name": "get_comment_image", "description": "Render the layer a comment is pinned to as an image (comment via REST with a token, image via the plugin)" },
     { "name": "mark_comment_done", "description": "Reply on a comment thread and add a done reaction (Figma REST API, needs a token with Comments: write)" }
   ]
 }

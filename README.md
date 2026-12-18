@@ -19,7 +19,7 @@ Figma MCP: Free, No Rate Limits
   <a href="https://github.com/alvinindra/figma-mcp-rust/stargazers"><img src="https://img.shields.io/github/stars/alvinindra/figma-mcp-rust?style=social" alt="GitHub stars" /></a>
 </p>
 
-Open-source Figma MCP server with full read/write access via plugin. The plugin tools use no REST API and have no rate limits; three optional comment tools use the REST API with a token. Turn text into designs and designs into real code. Works with Cursor, Claude, GitHub Copilot, Antigravity, and any MCP-compatible AI tool.
+Open-source Figma MCP server with full read/write access via plugin. The plugin tools use no REST API and have no rate limits; three optional comment tools read the comments from the REST API (comments endpoint only, with a token) and use the plugin for everything else. Turn text into designs and designs into real code. Works with Cursor, Claude, GitHub Copilot, Antigravity, and any MCP-compatible AI tool.
 
 **Highlights**
 - No Figma API token required for the plugin tools (only the 3 comment tools need one)
@@ -271,16 +271,21 @@ Serialized nodes carry `id`, `name`, `type`, `bounds` and `styles`, plus these f
 | `export_frames_to_pdf` | Export multiple frames as a single multi-page PDF file saved to disk |
 | `export_tokens` | Export design tokens (variables + paint styles) as JSON or CSS |
 
-### Comments (Figma REST API)
+### Comments (REST comments endpoint + plugin)
 
-These three tools read and answer review feedback. Unlike every other tool they use the
-**Figma REST API**, so they need a personal access token, but they do **not** need the Figma
-plugin to be connected. Everything else in this server keeps working without a token.
+These three tools read and answer review feedback. They need a personal access token, because
+the comments themselves come from the **Figma REST comments endpoint** (Tier 2). They **never**
+call the rate-limited file, nodes or images endpoints (Tier 1, which can lock a Starter plan out
+for days): the client refuses any other path. Everything about the document (layer names,
+which frame a layer is in, annotations, images) comes from the **plugin**, which has no rate
+limit, so the plugin should be running with the file open. Without it `list_comments` still
+returns the raw comments, with a note on what is missing. Everything else in this server keeps
+working without a token.
 
 | Tool | Description |
 |------|-------------|
-| `list_comments` | Comment threads (replies, author, time, resolved, "marked done") and Dev Mode annotations for a file or one frame; each comment is resolved to the layer it is pinned to (`[area]` for dragged regions) |
-| `get_comment_image` | Render the layer a comment is pinned to (or any node) and return it as an image |
+| `list_comments` | Comment threads (replies, author, time, resolved, "marked done") and Dev Mode annotations for a file or one frame; each comment is resolved to the layer it is pinned to (`[area]` for dragged regions), and Figma links in comment text are returned as `linkedNodes` |
+| `get_comment_image` | Render the layer a comment is pinned to (or any node) through the plugin and return it as an image |
 | `mark_comment_done` | Reply on a thread (default "Done") and add a `:white_check_mark:` reaction. Never edits the design |
 
 Example prompt: *"Read the open comments on https://www.figma.com/design/KEY/Name?node-id=132-5, summarize what each one asks for, and mark a thread done only for the changes I confirm."*
@@ -306,14 +311,34 @@ Example prompt: *"Read the open comments on https://www.figma.com/design/KEY/Nam
 | `includeResolved` | Include resolved threads (default `false`) |
 | `includeAnnotations` | Include Dev Mode annotations. Default: off for a whole-file read, on for a frame-scoped read. Pass `true` or `false` to override |
 
-A scoped call includes the frame's descendants (not its ancestors), reports how many threads
-were left out, and reads annotations from the same payload (so they cost nothing extra there).
+What comes from where:
 
-Annotations are a Dev Mode feature, which needs a paid plan: a file on a free or Starter plan
-has none. In a whole-file read they cost one extra, heavy Tier 1 call that downloads the whole
-document (up to 64 MB), so that read happens only with `includeAnnotations: true`.
+| Data | Source |
+|------|--------|
+| comment threads, replies, authors, pin positions | REST `GET /v1/files/:key/comments` (Tier 2) |
+| layer name and type of every pinned and linked node | plugin command `get_comment_nodes`, one batched call |
+| `linkedNodes` | parsed from the comment and reply text; only links to the same file key are resolved, others are listed with their key |
+| frame scoping | plugin: the pinned or linked node is the frame or inside it (ancestor chain) |
+| annotations | plugin `get_annotations`, scoped to the frame the same way |
 
-**`get_comment_image`**: `file` (required), exactly one of `commentId` or `nodeId` (passing both is an error; a reply id uses its thread's pin), `scale` (0.01 to 4, default 1), `format` (`png` or `jpg`). Renders above about 400 KB are re-rendered smaller, at most 3 renders per call.
+`linkedNodes` understands `https://www.figma.com/design/<key>/<name>?node-id=2092-49761&t=...`,
+the older `/file/`, `/proto/`, `/board/` and `/slides/` forms, branch URLs, and a `node-id` written
+with `-`, `:` or `%3A`. Ids are normalized to `2092:49761`.
+
+A scoped call includes the frame's descendants (not its ancestors), keeps a thread when its pinned
+node **or a node linked in its text** is inside the frame, and reports how many threads were left
+out (threads pinned only to the canvas never match a frame scope; a page id scopes to the whole page; a scope that does not exist in the open file is not applied and the call says so). Annotations are a Dev Mode feature, which needs a paid plan: a file on a free or Starter plan
+has none. Scoped to a frame they are read for that frame; in a whole-file read they cover only the
+page open in Figma and are read only with `includeAnnotations: true`.
+
+Without the plugin (not running, wrong file open, or an old build that needs a reload) the call still
+returns every comment with ids, authors, text, pinned node ids and `linkedNodes`, plus a note that
+names, annotations and frame scoping need the plugin; a requested scope is then not applied. It
+never falls back to a REST file read. The plugin cannot tell this server which file key it has
+open, so layer data is taken from the file open in Figma and the output names that file: make sure
+it is the one you asked about (the plugin build that can read its key is checked automatically).
+
+**`get_comment_image`**: `file` (required), exactly one of `commentId` or `nodeId` (passing both is an error; a reply id uses its thread's pin), `scale` (0.01 to 4, default 1), `format` (`png` or `jpg`). The image is rendered by the plugin (`get_screenshot`). Renders above about 400 KB are re-rendered smaller, at most 4 renders per call. A comment placed on the canvas with no layer (only an x/y position) renders the top-level layer under that point on the page open in Figma, or says there is none.
 
 **`mark_comment_done`**: `file` and `commentId` (required; a reply id resolves to its thread), `message` (reply text, default `Done`, empty string skips the reply), `react` (default `true`; skipped when the reaction is already there). Figma's API cannot resolve a thread, so the user still resolves it in Figma.
 
@@ -329,7 +354,7 @@ not posted and the output says so (an error when nothing else was done); adding 
 #### Token setup
 
 1. In Figma open Settings > Security > Personal access tokens and create a token with the scopes
-   `File content: read` (`file_content:read`) and `Comments: read` (`file_comments:read`); add
+   `Comments: read` (`file_comments:read`); add
    `Comments: write` (`file_comments:write`) for `mark_comment_done`, and optionally
    `Current user: read` (`current_user:read`) so `mark_comment_done` can tell its own earlier reply
    from someone else's when retried.
@@ -351,14 +376,14 @@ environment. If your setup is unclear, use the token file, which works everywher
 
 #### Rate limits
 
-The file, nodes and images endpoints are Tier 1 (about 10 calls a minute on Starter Full seats);
-comments are Tier 2. Calls are kept minimal: `list_comments` makes 1 comments request plus 1
-batched nodes request (whole file, plus 1 file request only with `includeAnnotations: true`) or
-1 subtree request (scoped); `get_comment_image` makes 1 render plus 1 download per attempt. On a
-429 the `Retry-After` value is shown, nothing is retried, and further calls fail fast until it
-passes (at most 15 minutes; this server does not hold off longer than that). The wait is kept per
-group: a 429 on a file, nodes or images call does not block comment calls such as
-`mark_comment_done`, and the other way round.
+Only Tier 2 comment endpoints are used: `GET /v1/files/:key/comments` (one request per
+`list_comments`, `get_comment_image` by comment id or `mark_comment_done` call), the comment and
+reaction POSTs of `mark_comment_done`, and `GET /v1/me` only in the duplicate-reply check described
+above. The file, nodes and images endpoints (Tier 1, about 10 calls a minute on Starter Full seats,
+and a 429 can carry a Retry-After of days) are never called, so a Tier 1 lockout does not affect
+these tools. On a 429 from the comments endpoint the `Retry-After` value is shown, nothing is
+retried, and further comment calls fail fast until it passes (at most 15 minutes; this server does
+not hold off longer than that). Plugin reads and renders are not rate limited.
 
 The comment logic is ported from [ejun-9/figma-comments-mcp](https://github.com/ejun-9/figma-comments-mcp)
 (ISC license), rewritten in Rust.

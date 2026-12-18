@@ -1,11 +1,17 @@
-//! Figma REST API tools: `list_comments`, `get_comment_image`, `mark_comment_done`.
+//! Comment tools: `list_comments`, `get_comment_image`, `mark_comment_done`.
 //!
-//! Unlike every other tool these do not go through the plugin bridge. They run
-//! **locally in whichever process receives the MCP call** (leader or follower),
-//! need no plugin connection, and are never proxied over the leader's `/rpc`.
-//! The handler dispatches them before the generic pipeline (see
-//! [`crate::tools::NodeIds::Local`]), and [`crate::schema::validate_rpc`] refuses
-//! them so a stray `/rpc` call fails clearly instead of reaching the plugin.
+//! They run **in whichever process receives the MCP call** (leader or follower)
+//! and are never proxied over the leader's `/rpc`: the handler dispatches them
+//! before the generic pipeline (see [`crate::tools::NodeIds::Local`]), and
+//! [`crate::schema::validate_rpc`] refuses their names so a stray `/rpc` call
+//! fails clearly instead of reaching the plugin.
+//!
+//! They talk to Figma REST only for the comments (Tier 2; see
+//! [`client::check_endpoint`]). Layer names, node ancestry, annotations and
+//! renders come from the plugin through [`plugin::PluginApi`], which reaches the
+//! plugin the way the generic pipeline does (`Node::send`, so a follower goes via
+//! the leader's `/rpc`). The plugin has no rate limit; the REST file, nodes and
+//! images endpoints are never called.
 //!
 //! The token comes from `FIGMA_TOKEN` or `~/.config/figma-mcp-rust/token` (under
 //! `%USERPROFILE%` on Windows; home is `HOME`, then `USERPROFILE`), read
@@ -15,13 +21,16 @@
 //! <https://github.com/ejun-9/figma-comments-mcp> (ISC license).
 
 pub mod client;
+pub mod links;
 pub mod model;
 pub mod parse;
+pub mod plugin;
 pub mod tools;
 
 use serde_json::{Map, Value};
 
 pub use client::{FigmaClient, RestError, Token};
+pub use plugin::{NodePlugin, PluginApi, PluginError};
 
 pub const LIST_COMMENTS: &str = "list_comments";
 pub const GET_COMMENT_IMAGE: &str = "get_comment_image";
@@ -65,22 +74,29 @@ impl Outcome {
     }
 }
 
-/// Run a REST tool with the real API. The token is read now, not at startup.
-pub async fn call(name: &str, args: Map<String, Value>) -> Outcome {
+/// Run a comment tool with the real API and the given plugin bridge. The token
+/// is read now, not at startup.
+pub async fn call(name: &str, args: Map<String, Value>, plugin: &dyn PluginApi) -> Outcome {
     match FigmaClient::from_environment() {
-        Ok(client) => dispatch(&client, name, &args).await,
+        Ok(client) => dispatch(&client, plugin, name, &args).await,
         Err(e) => Outcome::error(&e),
     }
 }
 
-/// Run a REST tool against a given client (a local mock in tests).
-pub async fn dispatch(client: &FigmaClient, name: &str, args: &Map<String, Value>) -> Outcome {
+/// Run a comment tool against a given client and plugin (a local mock and a
+/// fake bridge in tests).
+pub async fn dispatch(
+    client: &FigmaClient,
+    plugin: &dyn PluginApi,
+    name: &str,
+    args: &Map<String, Value>,
+) -> Outcome {
     match name {
-        LIST_COMMENTS => match tools::list_comments(client, args).await {
+        LIST_COMMENTS => match tools::list_comments(client, plugin, args).await {
             Ok(text) => Outcome::text(text),
             Err(e) => Outcome::error(&e),
         },
-        GET_COMMENT_IMAGE => match tools::get_comment_image(client, args).await {
+        GET_COMMENT_IMAGE => match tools::get_comment_image(client, plugin, args).await {
             Ok(img) => Outcome {
                 blocks: vec![
                     Block::Text(img.text),

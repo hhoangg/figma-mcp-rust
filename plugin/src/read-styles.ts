@@ -149,7 +149,12 @@ export const handleReadStyleRequest = async (request: any) => {
           const anns = nodeAnnotations(n);
           if (anns)
             for (const a of anns)
-              mergedAnnotations.push({ nodeId: n.id, annotation: a });
+              mergedAnnotations.push({
+                nodeId: n.id,
+                name: n.name,
+                type: n.type,
+                annotation: a,
+              });
           if ("children" in n) for (const child of n.children) collect(child);
         };
         collect(node);
@@ -167,7 +172,12 @@ export const handleReadStyleRequest = async (request: any) => {
       const processNode = (n: any) => {
         const anns = nodeAnnotations(n);
         if (anns && anns.length > 0)
-          annotated.push({ nodeId: n.id, name: n.name, annotations: anns });
+          annotated.push({
+            nodeId: n.id,
+            name: n.name,
+            type: n.type,
+            annotations: anns,
+          });
         if ("children" in n) for (const child of n.children) processNode(child);
       };
       processNode(figma.currentPage);

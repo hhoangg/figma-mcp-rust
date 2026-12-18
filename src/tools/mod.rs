@@ -22,10 +22,11 @@ pub enum NodeIds {
     SingleOptional,
     /// Pull `args["nodeIds"]` (array of strings) into `nodeIds`; rest into `params`.
     Multi,
-    /// The tool runs in-process against the Figma REST API (see [`crate::figma_rest`]).
-    /// The handler dispatches it before the generic pipeline, so it never reaches
-    /// the plugin bridge or the follower-to-leader `/rpc`. Its arguments are passed
-    /// through untouched.
+    /// A comment tool (see [`crate::figma_rest`]): runs in-process, reads comments
+    /// over REST (Tier 2 only) and uses the plugin through the node for everything
+    /// else. The handler dispatches it before the generic pipeline, and the tool
+    /// name itself is never forwarded to the plugin or accepted over `/rpc`. Its
+    /// arguments are passed through untouched.
     Local,
 }
 
@@ -122,5 +123,89 @@ pub fn to_plugin_params(tool: &str, params: &mut Map<String, Value>) {
         if let Some(v) = params.remove(schema_name) {
             params.insert(plugin_name.to_string(), v);
         }
+    }
+}
+
+/// Largest image file `import_image` will read from disk.
+const MAX_IMAGE_FILE_BYTES: u64 = 10 * 1024 * 1024;
+
+/// `import_image` may take `imagePath` (a local PNG/JPEG file) instead of
+/// `imageData`. The file is read and base64-encoded here, in the process that
+/// received the call, so the model never has to copy a long base64 string.
+/// Only PNG and JPEG files (checked by magic bytes) up to 10 MiB are accepted.
+pub fn resolve_image_path(params: &mut Map<String, Value>) -> Result<(), String> {
+    use base64::{engine::general_purpose::STANDARD, Engine};
+    let Some(path) = params.remove("imagePath") else {
+        return Ok(());
+    };
+    let Value::String(path) = path else {
+        return Err("imagePath must be a string".into());
+    };
+    if params
+        .get("imageData")
+        .is_some_and(|v| v.as_str().is_some_and(|s| !s.is_empty()))
+    {
+        return Err("pass either imagePath or imageData, not both".into());
+    }
+    let meta = std::fs::metadata(&path).map_err(|e| format!("imagePath {path}: {e}"))?;
+    if !meta.is_file() {
+        return Err(format!("imagePath {path} is not a file"));
+    }
+    if meta.len() > MAX_IMAGE_FILE_BYTES {
+        return Err(format!("imagePath {path} is larger than 10 MiB"));
+    }
+    let bytes = std::fs::read(&path).map_err(|e| format!("imagePath {path}: {e}"))?;
+    let is_png = bytes.starts_with(&[0x89, b'P', b'N', b'G']);
+    let is_jpeg = bytes.starts_with(&[0xFF, 0xD8, 0xFF]);
+    if !is_png && !is_jpeg {
+        return Err(format!("imagePath {path} is not a PNG or JPEG file"));
+    }
+    params.insert("imageData".into(), Value::String(STANDARD.encode(&bytes)));
+    Ok(())
+}
+
+#[cfg(test)]
+mod image_path_tests {
+    use super::*;
+    use serde_json::json;
+
+    fn params(v: Value) -> Map<String, Value> {
+        v.as_object().unwrap().clone()
+    }
+
+    #[test]
+    fn a_png_path_becomes_image_data() {
+        let file = std::env::temp_dir().join(format!("figma-mcp-test-{}.png", std::process::id()));
+        std::fs::write(&file, [0x89, b'P', b'N', b'G', 1, 2, 3]).unwrap();
+        let mut p = params(json!({"imagePath": file.to_str().unwrap(), "x": 1}));
+        resolve_image_path(&mut p).unwrap();
+        assert!(p.get("imagePath").is_none());
+        assert_eq!(p["imageData"], json!("iVBORwECAw=="));
+        assert_eq!(p["x"], json!(1));
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn a_non_image_file_is_refused() {
+        let file = std::env::temp_dir().join(format!("figma-mcp-test-{}.txt", std::process::id()));
+        std::fs::write(&file, b"token=abc").unwrap();
+        let mut p = params(json!({"imagePath": file.to_str().unwrap()}));
+        let err = resolve_image_path(&mut p).unwrap_err();
+        assert!(err.contains("not a PNG or JPEG"), "{err}");
+        assert!(p.get("imageData").is_none());
+        let _ = std::fs::remove_file(&file);
+    }
+
+    #[test]
+    fn both_path_and_data_is_refused() {
+        let mut p = params(json!({"imagePath": "/tmp/x.png", "imageData": "AAAA"}));
+        assert!(resolve_image_path(&mut p).is_err());
+    }
+
+    #[test]
+    fn no_path_leaves_params_alone() {
+        let mut p = params(json!({"imageData": "AAAA"}));
+        resolve_image_path(&mut p).unwrap();
+        assert_eq!(p["imageData"], json!("AAAA"));
     }
 }
